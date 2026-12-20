@@ -178,7 +178,7 @@ static const struct power_supply_desc charger_desc = {
 	.get_property = charger_get,
 };
 
-static char *charger_supplied_to[] = { "battery" };
+static char *charger_supplied_to[] = { "battery", "max170xx_battery" };
 
 static int charger_probe(struct platform_device *pdev)
 {

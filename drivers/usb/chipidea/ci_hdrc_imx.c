@@ -15,7 +15,6 @@
 #include <linux/clk.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/pm_qos.h>
-#include <linux/busfreq-imx.h>
 
 #include "ci.h"
 #include "ci_hdrc_imx.h"
@@ -99,12 +98,9 @@ struct ci_hdrc_imx_data {
 	struct clk *clk;
 	struct clk *clk_wakeup;
 	struct imx_usbmisc_data *usbmisc_data;
-	/* wakeup interrupt*/
-	int irq;
 	bool supports_runtime_pm;
 	bool override_phy_control;
 	bool in_lpm;
-	bool wakeup_int;
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *pinctrl_hsic_active;
 	struct regulator *hsic_pad_regulator;
@@ -333,36 +329,11 @@ static int ci_hdrc_imx_notify_event(struct ci_hdrc *ci, unsigned int event)
 		if (ci->usb_phy)
 			schedule_work(&ci->usb_phy->chg_work);
 		break;
-	case CI_HDRC_CONTROLLER_PULLUP_EVENT:
-		if (ci->role == CI_ROLE_GADGET &&
-		    ci->gadget.speed == USB_SPEED_HIGH)
-			imx_usbmisc_pullup(data->usbmisc_data,
-					   ci->gadget.connected);
-		break;
 	default:
 		break;
 	}
 
 	return ret;
-}
-
-static irqreturn_t ci_wakeup_irq_handler(int irq, void *data)
-{
-	struct platform_device *pdev = data;
-	struct ci_hdrc_imx_data *imx_data = platform_get_drvdata(pdev);
-
-	if (imx_data->in_lpm) {
-		if (imx_data->wakeup_int)
-			return IRQ_HANDLED;
-
-		disable_irq_nosync(irq);
-		imx_data->wakeup_int = true;
-		pm_runtime_resume(&imx_data->ci_pdev->dev);
-
-		return IRQ_HANDLED;
-	}
-
-	return IRQ_NONE;
 }
 
 static void ci_hdrc_imx_disable_regulator(void *arg)
@@ -473,7 +444,6 @@ static int ci_hdrc_imx_probe(struct platform_device *pdev)
 	if (pdata.flags & CI_HDRC_PMQOS)
 		cpu_latency_qos_add_request(&data->pm_qos_req, 0);
 
-	request_bus_freq(BUS_FREQ_HIGH);
 	ret = imx_get_clks(dev);
 	if (ret)
 		goto qos_remove_request;
@@ -523,15 +493,6 @@ static int ci_hdrc_imx_probe(struct platform_device *pdev)
 
 	if (pdata.flags & CI_HDRC_SUPPORTS_RUNTIME_PM)
 		data->supports_runtime_pm = true;
-
-	data->irq = platform_get_irq_optional(pdev, 1);
-	if (data->irq > 0) {
-		ret = devm_request_threaded_irq(dev, data->irq,
-				NULL, ci_wakeup_irq_handler,
-				IRQF_ONESHOT, "ci_imx_wakeup", pdev);
-		if (ret)
-			goto err_clk;
-	}
 
 	ret = imx_usbmisc_init(data->usbmisc_data);
 	if (ret) {
@@ -587,7 +548,6 @@ err_clk:
 err_wakeup_clk:
 	imx_disable_unprepare_clks(dev);
 qos_remove_request:
-	release_bus_freq(BUS_FREQ_HIGH);
 	if (pdata.flags & CI_HDRC_PMQOS)
 		cpu_latency_qos_remove_request(&data->pm_qos_req);
 	data->ci_pdev = NULL;
@@ -613,7 +573,6 @@ static void ci_hdrc_imx_remove(struct platform_device *pdev)
 	if (data->ci_pdev) {
 		imx_disable_unprepare_clks(&pdev->dev);
 		clk_disable_unprepare(data->clk_wakeup);
-		release_bus_freq(BUS_FREQ_HIGH);
 		if (data->plat_data->flags & CI_HDRC_PMQOS)
 			cpu_latency_qos_remove_request(&data->pm_qos_req);
 	}
@@ -643,7 +602,6 @@ static int imx_controller_suspend(struct device *dev,
 	}
 
 	imx_disable_unprepare_clks(dev);
-	release_bus_freq(BUS_FREQ_HIGH);
 	if (data->plat_data->flags & CI_HDRC_PMQOS)
 		cpu_latency_qos_remove_request(&data->pm_qos_req);
 
@@ -660,13 +618,14 @@ static int imx_controller_resume(struct device *dev,
 
 	dev_dbg(dev, "at %s\n", __func__);
 
-	if (!data->in_lpm)
+	if (!data->in_lpm) {
+		WARN_ON(1);
 		return 0;
+	}
 
 	if (data->plat_data->flags & CI_HDRC_PMQOS)
 		cpu_latency_qos_add_request(&data->pm_qos_req, 0);
 
-	request_bus_freq(BUS_FREQ_HIGH);
 	ret = imx_prepare_enable_clks(dev);
 	if (ret)
 		return ret;
@@ -678,11 +637,6 @@ static int imx_controller_resume(struct device *dev,
 	if (ret) {
 		dev_err(dev, "usbmisc resume failed, ret=%d\n", ret);
 		goto clk_disable;
-	}
-
-	if (data->wakeup_int) {
-		data->wakeup_int = false;
-		enable_irq(data->irq);
 	}
 
 	return 0;
@@ -707,10 +661,6 @@ static int ci_hdrc_imx_suspend(struct device *dev)
 		return ret;
 
 	pinctrl_pm_select_sleep_state(dev);
-
-	if (device_may_wakeup(dev))
-		enable_irq_wake(data->irq);
-
 	return ret;
 }
 
@@ -718,9 +668,6 @@ static int ci_hdrc_imx_resume(struct device *dev)
 {
 	struct ci_hdrc_imx_data *data = dev_get_drvdata(dev);
 	int ret;
-
-	if (device_may_wakeup(dev))
-		disable_irq_wake(data->irq);
 
 	pinctrl_pm_select_default_state(dev);
 	ret = imx_controller_resume(dev, PMSG_RESUME);
@@ -737,8 +684,10 @@ static int ci_hdrc_imx_runtime_suspend(struct device *dev)
 {
 	struct ci_hdrc_imx_data *data = dev_get_drvdata(dev);
 
-	if (data->in_lpm)
+	if (data->in_lpm) {
+		WARN_ON(1);
 		return 0;
+	}
 
 	return imx_controller_suspend(dev, PMSG_AUTO_SUSPEND);
 }

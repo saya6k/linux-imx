@@ -2426,5 +2426,24 @@ config MFD_RSMU_SPI
 	  Additional drivers must be enabled in order to use the functionality
 	  of the device.
 
+config MFD_DUET_MAX77696
+	tristate "MAX77696 PMIC on the Kindle Oasis"
+	depends on I2C
+	select MFD_CORE
+	select REGMAP_I2C
+	select REGMAP_IRQ
+
+config DUET_MAX77696_CELLS
+	tristate "Kindle Oasis MAX77696 power key, charger status, front light"
+	depends on MFD_DUET_MAX77696 && INPUT && POWER_SUPPLY && BACKLIGHT_CLASS_DEVICE
+
+config DUET_MAX77696_ADC
+	bool "Kindle Oasis MAX77696 display thermistor"
+	depends on MFD_DUET_MAX77696=y
+
+config DUET_MAX77696_I2C
+	tristate "Kindle Oasis MAX77696 RTC and USB detector"
+	depends on MFD_DUET_MAX77696 && RTC_CLASS && MFD_SYSCON
+
 endmenu
 endif
