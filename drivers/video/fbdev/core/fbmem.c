@@ -30,10 +30,10 @@ struct class *fb_class;
 
 DEFINE_MUTEX(registration_lock);
 struct fb_info *registered_fb[FB_MAX] __read_mostly;
-EXPORT_SYMBOL(registered_fb);
-
 int num_registered_fb __read_mostly;
-EXPORT_SYMBOL(num_registered_fb);
+#define for_each_registered_fb(i)		\
+	for (i = 0; i < FB_MAX; i++)		\
+		if (!registered_fb[i]) {} else
 
 struct fb_info *get_fb_info(unsigned int idx)
 {
@@ -239,8 +239,11 @@ fb_set_var(struct fb_info *info, struct fb_var_screeninfo *var)
 		ret = fb_mode_is_equal(&mode1, &mode2);
 		if (!ret) {
 			ret = fbcon_mode_deleted(info, &mode1);
-			if (!ret)
+			if (!ret) {
+				if (info->mode && fb_mode_is_equal(info->mode, &mode1))
+					info->mode = NULL;
 				fb_delete_videomode(&mode1, &info->modelist);
+			}
 		}
 
 		return ret ? -EINVAL : 0;
@@ -340,6 +343,19 @@ fb_set_var(struct fb_info *info, struct fb_var_screeninfo *var)
 	return 0;
 }
 EXPORT_SYMBOL(fb_set_var);
+
+int fb_set_var_from_user(struct fb_info *info, struct fb_var_screeninfo *var)
+{
+	int ret = fbcon_modechange_possible(info, var);
+
+	if (!ret)
+		ret = fb_set_var(info, var);
+	if (!ret)
+		fbcon_update_vcs(info, var->activate & FB_ACTIVATE_ALL);
+
+	return ret;
+}
+EXPORT_SYMBOL(fb_set_var_from_user);
 
 int
 fb_blank(struct fb_info *info, int blank)
@@ -447,7 +463,7 @@ static int do_register_framebuffer(struct fb_info *fb_info)
 	num_registered_fb++;
 	registered_fb[i] = fb_info;
 
-#if (defined CONFIG_GUMSTIX_AM200EPD) || (defined CONFIG_FB_MXC_HDMI) || (defined CONFIG_FB_MXS_SII902X)
+#ifdef CONFIG_GUMSTIX_AM200EPD
 	{
 		struct fb_event event;
 		event.info = fb_info;
@@ -490,10 +506,11 @@ static void do_unregister_framebuffer(struct fb_info *fb_info)
 		fb_info->pixmap.addr = NULL;
 	}
 
+	fbcon_delete_modelist(&fb_info->modelist);
 	fb_destroy_modelist(&fb_info->modelist);
 	registered_fb[fb_info->node] = NULL;
 	num_registered_fb--;
-#if (defined CONFIG_GUMSTIX_AM200EPD) || (defined CONFIG_FB_MXC_HDMI) || (defined CONFIG_FB_MXS_SII902X)
+#ifdef CONFIG_GUMSTIX_AM200EPD
 	{
 		struct fb_event event;
 		event.info = fb_info;
@@ -594,25 +611,13 @@ EXPORT_SYMBOL(devm_register_framebuffer);
  */
 void fb_set_suspend(struct fb_info *info, int state)
 {
-#ifdef CONFIG_FB_MXC_HDMI
-	struct fb_event event;
-#endif
 	WARN_CONSOLE_UNLOCKED();
 
-#ifdef CONFIG_FB_MXC_HDMI
-	event.info = info;
-#endif
 	if (state) {
-#ifdef CONFIG_FB_MXC_HDMI
-		fb_notifier_call_chain(FB_EVENT_SUSPEND, &event);
-#endif
 		fbcon_suspended(info);
 		info->state = FBINFO_STATE_SUSPENDED;
 	} else {
 		info->state = FBINFO_STATE_RUNNING;
-#ifdef CONFIG_FB_MXC_HDMI
-		fb_notifier_call_chain(FB_EVENT_RESUME, &event);
-#endif
 		fbcon_resumed(info);
 	}
 }
@@ -690,6 +695,18 @@ int fb_new_modelist(struct fb_info *info)
 
 	if (list_empty(&info->modelist))
 		return 1;
+
+	/*
+	 * The new modelist may not contain the current mode (info->var), and
+	 * fbcon_new_modelist() below only re-points consoles mapped to this
+	 * framebuffer. Add the current mode here so info->var keeps a match
+	 * even when fbcon is unbound.
+	 */
+	if (!fb_match_mode(&info->var, &info->modelist)) {
+		fb_var_to_videomode(&mode, &info->var);
+		if (fb_add_videomode(&mode, &info->modelist))
+			return 1;
+	}
 
 	fbcon_new_modelist(info);
 

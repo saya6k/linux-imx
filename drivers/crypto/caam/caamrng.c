@@ -15,7 +15,6 @@
 #include <linux/dma-mapping.h>
 #include <linux/kernel.h>
 #include <linux/kfifo.h>
-#include <linux/busfreq-imx.h>
 
 #include "compat.h"
 
@@ -102,7 +101,6 @@ static int caam_rng_read_one(struct device *jrdev,
 		return -ENOMEM;
 	}
 
-	request_bus_freq(BUS_FREQ_HIGH);
 	init_completion(done);
 	err = caam_jr_enqueue(jrdev,
 			      caam_init_desc(desc, dst_dma),
@@ -112,7 +110,6 @@ static int caam_rng_read_one(struct device *jrdev,
 		err = 0;
 	}
 
-	release_bus_freq(BUS_FREQ_HIGH);
 	dma_unmap_single(jrdev, dst_dma, len, DMA_FROM_DEVICE);
 
 	return err ?: (ret ?: len);
@@ -184,7 +181,9 @@ static inline void test_len(struct hwrng *rng, size_t len, bool wait)
 	struct device *dev = ctx->ctrldev;
 
 	buf = kcalloc(CAAM_RNG_MAX_FIFO_STORE_SIZE, sizeof(u8), GFP_KERNEL);
-
+	if (!buf) {
+		return;
+	}
 	while (len > 0) {
 		read_len = rng->read(rng, buf, len, wait);
 

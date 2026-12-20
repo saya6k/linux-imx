@@ -129,8 +129,6 @@ extern const int phy_10gbit_features_array[1];
  * @PHY_INTERFACE_MODE_QUSGMII: Quad Universal SGMII
  * @PHY_INTERFACE_MODE_1000BASEKX: 1000Base-KX - with Clause 73 AN
  * @PHY_INTERFACE_MODE_10G_QXGMII: 10G-QXGMII - 4 ports over 10G USXGMII
- * @PHY_INTERFACE_MODE_25GKR: 25GBASE-KR - with Clause 73 AN
- * @PHY_INTERFACE_MODE_40GKR4: 40GBASE-KR4 - with Clause 73 AN
  * @PHY_INTERFACE_MODE_MAX: Book keeping
  *
  * Describes the interface between the MAC and PHY.
@@ -172,9 +170,6 @@ typedef enum {
 	PHY_INTERFACE_MODE_QUSGMII,
 	PHY_INTERFACE_MODE_1000BASEKX,
 	PHY_INTERFACE_MODE_10G_QXGMII,
-	PHY_INTERFACE_MODE_2500SGMII,
-	PHY_INTERFACE_MODE_25GKR,
-	PHY_INTERFACE_MODE_40GKR4,
 	PHY_INTERFACE_MODE_MAX,
 } phy_interface_t;
 
@@ -190,6 +185,16 @@ static inline void phy_interface_zero(unsigned long *intf)
 static inline bool phy_interface_empty(const unsigned long *intf)
 {
 	return bitmap_empty(intf, PHY_INTERFACE_MODE_MAX);
+}
+
+static inline void phy_interface_copy(unsigned long *d, const unsigned long *s)
+{
+	bitmap_copy(d, s, PHY_INTERFACE_MODE_MAX);
+}
+
+static inline unsigned int phy_interface_weight(const unsigned long *intf)
+{
+	return bitmap_weight(intf, PHY_INTERFACE_MODE_MAX);
 }
 
 static inline void phy_interface_and(unsigned long *dst, const unsigned long *a,
@@ -240,8 +245,6 @@ static inline const char *phy_modes(phy_interface_t interface)
 		return "gmii";
 	case PHY_INTERFACE_MODE_SGMII:
 		return "sgmii";
-	case PHY_INTERFACE_MODE_2500SGMII:
-		return "sgmii-2500";
 	case PHY_INTERFACE_MODE_TBI:
 		return "tbi";
 	case PHY_INTERFACE_MODE_REVMII:
@@ -300,10 +303,6 @@ static inline const char *phy_modes(phy_interface_t interface)
 		return "qusgmii";
 	case PHY_INTERFACE_MODE_10G_QXGMII:
 		return "10g-qxgmii";
-	case PHY_INTERFACE_MODE_25GKR:
-		return "25gbase-kr";
-	case PHY_INTERFACE_MODE_40GKR4:
-		return "40gbase-kr4";
 	default:
 		return "unknown";
 	}
@@ -612,6 +611,7 @@ struct macsec_ops;
  * @adv_old: Saved advertised while power saving for WoL
  * @supported_eee: supported PHY EEE linkmodes
  * @advertising_eee: Currently advertised EEE linkmodes
+ * @eee_enabled: Flag indicating whether the EEE feature is enabled
  * @enable_tx_lpi: When True, MAC should transmit LPI to PHY
  * @eee_cfg: User configuration of EEE
  * @lp_advertising: Current link partner advertised linkmodes
@@ -731,6 +731,7 @@ struct phy_device {
 	/* used for eee validation and configuration*/
 	__ETHTOOL_DECLARE_LINK_MODE_MASK(supported_eee);
 	__ETHTOOL_DECLARE_LINK_MODE_MASK(advertising_eee);
+	bool eee_enabled;
 
 	/* Host supported PHY interface types. Should be ignored if empty. */
 	DECLARE_PHY_INTERFACE_MASK(host_interfaces);
@@ -823,12 +824,6 @@ struct phy_tdr_config {
 	s8 pair;
 };
 #define PHY_PAIR_ALL -1
-
-enum phy_inband_aneg {
-	PHY_INBAND_ANEG_UNKNOWN		= BIT(0),
-	PHY_INBAND_ANEG_OFF		= BIT(1),
-	PHY_INBAND_ANEG_ON		= BIT(2),
-};
 
 /**
  * struct phy_plca_cfg - Configuration of the PLCA (Physical Layer Collision
@@ -993,22 +988,6 @@ struct phy_driver {
 	 * if phydev->autoneg is off
 	 */
 	int (*config_aneg)(struct phy_device *phydev);
-
-	/**
-	 * @validate_inband_aneg: Report what types of in-band auto-negotiation
-	 * are available for the given PHY interface type. Returns a bit mask
-	 * of type enum phy_inband_aneg. Returning negative error codes is not
-	 * permitted.
-	 */
-	int (*validate_inband_aneg)(struct phy_device *phydev,
-				    phy_interface_t interface);
-
-	/**
-	 * @config_inband_aneg: Enable or disable in-band auto-negotiation for
-	 * the system-side interface if the PHY operates in a mode that
-	 * requires it: (Q)SGMII, USXGMII, 1000Base-X, etc.
-	 */
-	int (*config_inband_aneg)(struct phy_device *phydev, bool enabled);
 
 	/** @aneg_done: Determines the auto negotiation result */
 	int (*aneg_done)(struct phy_device *phydev);
@@ -1862,9 +1841,6 @@ void phy_stop(struct phy_device *phydev);
 int phy_config_aneg(struct phy_device *phydev);
 int _phy_start_aneg(struct phy_device *phydev);
 int phy_start_aneg(struct phy_device *phydev);
-int phy_validate_inband_aneg(struct phy_device *phydev,
-			     phy_interface_t interface);
-int phy_config_inband_aneg(struct phy_device *phydev, bool enabled);
 int phy_aneg_done(struct phy_device *phydev);
 int phy_speed_down(struct phy_device *phydev, bool sync);
 int phy_speed_up(struct phy_device *phydev);
@@ -2064,6 +2040,7 @@ void phy_advertise_eee_all(struct phy_device *phydev);
 void phy_support_sym_pause(struct phy_device *phydev);
 void phy_support_asym_pause(struct phy_device *phydev);
 void phy_support_eee(struct phy_device *phydev);
+void phy_disable_eee(struct phy_device *phydev);
 void phy_set_sym_pause(struct phy_device *phydev, bool rx, bool tx,
 		       bool autoneg);
 void phy_set_asym_pause(struct phy_device *phydev, bool rx, bool tx);

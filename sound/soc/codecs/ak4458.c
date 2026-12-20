@@ -630,24 +630,16 @@ static struct snd_soc_dai_driver ak4497_dai = {
 
 static void ak4458_reset(struct ak4458_priv *ak4458, bool active)
 {
-	int ret;
-
 	if (!IS_ERR_OR_NULL(ak4458->reset)) {
-		if (active) {
+		if (active)
 			reset_control_assert(ak4458->reset);
-			read_poll_timeout(reset_control_status, ret, ret == 1, 100, 100000,
-				  false, ak4458->reset);
-		} else {
+		else
 			reset_control_deassert(ak4458->reset);
-			read_poll_timeout(reset_control_status, ret, ret == 0, 100, 100000,
-				  false, ak4458->reset);
-		}
-		usleep_range(5000, 6000);
+		usleep_range(1000, 2000);
 	}
 }
 
-#ifdef CONFIG_PM
-static int __maybe_unused ak4458_runtime_suspend(struct device *dev)
+static int ak4458_runtime_suspend(struct device *dev)
 {
 	struct ak4458_priv *ak4458 = dev_get_drvdata(dev);
 
@@ -663,7 +655,7 @@ static int __maybe_unused ak4458_runtime_suspend(struct device *dev)
 	return 0;
 }
 
-static int __maybe_unused ak4458_runtime_resume(struct device *dev)
+static int ak4458_runtime_resume(struct device *dev)
 {
 	struct ak4458_priv *ak4458 = dev_get_drvdata(dev);
 	int ret;
@@ -684,14 +676,15 @@ static int __maybe_unused ak4458_runtime_resume(struct device *dev)
 	regcache_mark_dirty(ak4458->regmap);
 
 	ret = regcache_sync(ak4458->regmap);
-	if (ret) {
-		regulator_bulk_disable(ARRAY_SIZE(ak4458->supplies),
-				       ak4458->supplies);
-		return ret;
-	}
+	if (ret)
+		goto err;
+
 	return 0;
+err:
+	regcache_cache_only(ak4458->regmap, true);
+	regulator_bulk_disable(ARRAY_SIZE(ak4458->supplies), ak4458->supplies);
+	return ret;
 }
-#endif /* CONFIG_PM */
 
 static const struct snd_soc_component_driver soc_codec_dev_ak4458 = {
 	.controls		= ak4458_snd_controls,
@@ -740,16 +733,14 @@ static const struct ak4458_drvdata ak4497_drvdata = {
 };
 
 static const struct dev_pm_ops ak4458_pm = {
-	SET_RUNTIME_PM_OPS(ak4458_runtime_suspend, ak4458_runtime_resume, NULL)
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
-				pm_runtime_force_resume)
+	RUNTIME_PM_OPS(ak4458_runtime_suspend, ak4458_runtime_resume, NULL)
+	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 };
 
 static int ak4458_i2c_probe(struct i2c_client *i2c)
 {
 	struct ak4458_priv *ak4458;
 	int ret, i;
-	int reg;
 
 	ak4458 = devm_kzalloc(&i2c->dev, sizeof(*ak4458), GFP_KERNEL);
 	if (!ak4458)
@@ -796,17 +787,6 @@ static int ak4458_i2c_probe(struct i2c_client *i2c)
 
 	pm_runtime_enable(&i2c->dev);
 	regcache_cache_only(ak4458->regmap, true);
-	ak4458_reset(ak4458, false);
-
-	/* Check if first register can be read or not */
-	ret = regmap_read_bypassed(ak4458->regmap, AK4458_00_CONTROL1, &reg);
-	if (ret < 0) {
-		ak4458_reset(ak4458, true);
-		pm_runtime_disable(&i2c->dev);
-		return -ENODEV;
-	}
-
-	ak4458_reset(ak4458, true);
 
 	return 0;
 }
@@ -826,7 +806,7 @@ MODULE_DEVICE_TABLE(of, ak4458_of_match);
 static struct i2c_driver ak4458_i2c_driver = {
 	.driver = {
 		.name = "ak4458",
-		.pm = &ak4458_pm,
+		.pm = pm_ptr(&ak4458_pm),
 		.of_match_table = ak4458_of_match,
 		},
 	.probe = ak4458_i2c_probe,

@@ -47,7 +47,6 @@
 #define RESOLUTION_LOC		1
 #define MAX_CONTACTS_LOC	5
 #define TRIGGER_LOC		6
-#define GOODIX_POLL_INTERVAL_MS		17	/* 17ms = 60fps */
 
 /* Our special handling for GPIO accesses through ACPI is x86 specific */
 #if defined CONFIG_X86 && defined CONFIG_ACPI
@@ -498,14 +497,6 @@ sync:
 	input_sync(ts->input_dev);
 }
 
-static void goodix_ts_work_i2c_poll(struct input_dev *input)
-{
-	struct goodix_ts_data *ts = input_get_drvdata(input);
-
-	goodix_process_events(ts);
-	goodix_i2c_write_u8(ts->client, GOODIX_READ_COOR_ADDR, 0);
-}
-
 /**
  * goodix_ts_irq_handler - The IRQ handler
  *
@@ -517,44 +508,18 @@ static irqreturn_t goodix_ts_irq_handler(int irq, void *dev_id)
 	struct goodix_ts_data *ts = dev_id;
 
 	goodix_process_events(ts);
-
-	/*
-	 * according to debug, for 911 chip, when touch over 3 fingers
-	 * in the meantime, this 911 chip need wait a bit time to let
-	 * internal logic retrun back to normal to handle the i2c operation
-	 * otherwise the following i2c command may meet timeout fail.
-	 */
-	if (!strcmp(ts->id, "911"))
-		usleep_range(50, 100);
-
 	goodix_i2c_write_u8(ts->client, GOODIX_READ_COOR_ADDR, 0);
 
 	return IRQ_HANDLED;
 }
 
-static void goodix_enable_irq(struct goodix_ts_data *ts)
-{
-	if (ts->client->irq)
-		enable_irq(ts->client->irq);
-}
-
-static void goodix_disable_irq(struct goodix_ts_data *ts)
-{
-	if (ts->client->irq)
-		disable_irq(ts->client->irq);
-}
-
 static void goodix_free_irq(struct goodix_ts_data *ts)
 {
-	if (ts->client->irq)
-		devm_free_irq(&ts->client->dev, ts->client->irq, ts);
+	devm_free_irq(&ts->client->dev, ts->client->irq, ts);
 }
 
 static int goodix_request_irq(struct goodix_ts_data *ts)
 {
-	if (!ts->client->irq)
-		return 0;
-
 	return devm_request_threaded_irq(&ts->client->dev, ts->client->irq,
 					 NULL, goodix_ts_irq_handler,
 					 ts->irq_flags, ts->client->name, ts);
@@ -1055,7 +1020,7 @@ retry_get_irq_gpio:
 	default:
 		if (ts->gpiod_int && ts->gpiod_rst) {
 			ts->reset_controller_at_probe = true;
-			ts->load_cfg_from_disk = false;
+			ts->load_cfg_from_disk = true;
 			ts->irq_pin_access_method = IRQ_PIN_ACCESS_GPIO;
 		}
 	}
@@ -1082,7 +1047,7 @@ static void goodix_read_config(struct goodix_ts_data *ts)
 	 */
 	if (!ts->firmware_name) {
 		error = goodix_i2c_read(ts->client, ts->chip->config_addr,
-					ts->config, 9);
+					ts->config, ts->chip->config_len);
 		if (error) {
 			ts->int_trigger_type = GOODIX_INT_TRIGGER;
 			ts->max_touch_num = GOODIX_MAX_CONTACTS;
@@ -1091,7 +1056,8 @@ static void goodix_read_config(struct goodix_ts_data *ts)
 	}
 
 	ts->int_trigger_type = ts->config[TRIGGER_LOC] & 0x03;
-	ts->max_touch_num = ts->config[MAX_CONTACTS_LOC] & 0x0f;
+	ts->max_touch_num = min(ts->config[MAX_CONTACTS_LOC] & 0x0f,
+				GOODIX_MAX_CONTACTS);
 
 	x_max = get_unaligned_le16(&ts->config[RESOLUTION_LOC]);
 	y_max = get_unaligned_le16(&ts->config[RESOLUTION_LOC + 2]);
@@ -1254,18 +1220,6 @@ retry_read_config:
 		return error;
 	}
 
-	input_set_drvdata(ts->input_dev, ts);
-
-	if (!ts->client->irq) {
-		error = input_setup_polling(ts->input_dev, goodix_ts_work_i2c_poll);
-		if (error) {
-			dev_err(&ts->client->dev,
-				 "could not set up polling mode, %d\n", error);
-			return error;
-		}
-		input_set_poll_interval(ts->input_dev, GOODIX_POLL_INTERVAL_MS);
-	}
-
 	error = input_register_device(ts->input_dev);
 	if (error) {
 		dev_err(&ts->client->dev,
@@ -1283,9 +1237,6 @@ retry_read_config:
 	error = goodix_create_pen_input(ts);
 	if (error)
 		return error;
-
-	if (device_property_read_bool(ts->input_dev->dev.parent, "edge-failling-trigger"))
-		ts->int_trigger_type = GOODIX_INT_TRIGGER;
 
 	ts->irq_flags = goodix_irq_flags[ts->int_trigger_type] | IRQF_ONESHOT;
 	error = goodix_request_irq(ts);
@@ -1472,7 +1423,7 @@ static int goodix_suspend(struct device *dev)
 
 	/* We need gpio pins to suspend/resume */
 	if (ts->irq_pin_access_method == IRQ_PIN_ACCESS_NONE) {
-		goodix_disable_irq(ts);
+		disable_irq(client->irq);
 		return 0;
 	}
 
@@ -1516,7 +1467,7 @@ static int goodix_resume(struct device *dev)
 	int error;
 
 	if (ts->irq_pin_access_method == IRQ_PIN_ACCESS_NONE) {
-		goodix_enable_irq(ts);
+		enable_irq(client->irq);
 		return 0;
 	}
 
@@ -1545,11 +1496,9 @@ static int goodix_resume(struct device *dev)
 		if (error)
 			return error;
 
-		if (ts->load_cfg_from_disk) {
-			error = goodix_send_cfg(ts, ts->config, ts->chip->config_len);
-			if (error)
-				return error;
-		}
+		error = goodix_send_cfg(ts, ts->config, ts->chip->config_len);
+		if (error)
+			return error;
 	}
 
 	error = goodix_request_irq(ts);
@@ -1571,6 +1520,7 @@ MODULE_DEVICE_TABLE(i2c, goodix_ts_id);
 static const struct acpi_device_id goodix_acpi_match[] = {
 	{ "GDIX1001", 0 },
 	{ "GDIX1002", 0 },
+	{ "GDIX1003", 0 },
 	{ "GDX9110", 0 },
 	{ }
 };

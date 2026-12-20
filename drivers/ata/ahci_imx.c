@@ -74,8 +74,6 @@ struct imx_ahci_priv {
 	u32 imped_ratio;
 };
 
-void *sg_io_buffer_hack;
-
 static int ahci_imx_hotplug;
 module_param_named(hotplug, ahci_imx_hotplug, int, 0644);
 MODULE_PARM_DESC(hotplug, "AHCI IMX hot-plug support (0=Don't support, 1=support)");
@@ -644,18 +642,19 @@ static int ahci_imx_softreset(struct ata_link *link, unsigned int *class,
 	int ret;
 
 	if (imxpriv->type == AHCI_IMX53)
-		ret = ahci_pmp_retry_srst_ops.softreset(link, class, deadline);
+		ret = ahci_pmp_retry_srst_ops.reset.softreset(link, class,
+							      deadline);
 	else
-		ret = ahci_ops.softreset(link, class, deadline);
+		ret = ahci_ops.reset.softreset(link, class, deadline);
 
 	return ret;
 }
 
 static struct ata_port_operations ahci_imx_ops = {
-	.inherits	= &ahci_ops,
-	.host_stop	= ahci_imx_host_stop,
-	.error_handler	= ahci_imx_error_handler,
-	.softreset	= ahci_imx_softreset,
+	.inherits		= &ahci_ops,
+	.host_stop		= ahci_imx_host_stop,
+	.error_handler		= ahci_imx_error_handler,
+	.reset.softreset	= ahci_imx_softreset,
 };
 
 static const struct ata_port_info ahci_imx_port_info = {
@@ -833,7 +832,7 @@ static u32 imx_ahci_parse_props(struct device *dev,
 	return reg_value;
 }
 
-static struct scsi_host_template ahci_platform_sht = {
+static const struct scsi_host_template ahci_platform_sht = {
 	AHCI_SHT(DRV_NAME),
 };
 
@@ -970,24 +969,6 @@ static int imx_ahci_probe(struct platform_device *pdev)
 		}
 		reg_val = clk_get_rate(imxpriv->ahb_clk) / 1000;
 		writel(reg_val, hpriv->mmio + IMX_TIMER1MS);
-	}
-
-	/*
-	 * Due to IP bug on the Synopsis 3.00 SATA version,
-	 * which is present on mx6q, and not on mx53,
-	 * we should use sg_tablesize = 1 for reliable operation
-	 */
-	if (imxpriv->type == AHCI_IMX6Q || imxpriv->type == AHCI_IMX6QP) {
-		dma_addr_t dma;
-
-		ahci_platform_sht.sg_tablesize = 1;
-
-		sg_io_buffer_hack = dma_alloc_coherent(dev, 0x10000,
-				&dma, GFP_KERNEL);
-		if (!sg_io_buffer_hack) {
-			ret = -ENOMEM;
-			goto disable_sata;
-		}
 	}
 
 	ret = ahci_platform_init_host(pdev, hpriv, &ahci_imx_port_info,

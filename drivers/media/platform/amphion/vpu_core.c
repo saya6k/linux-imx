@@ -151,12 +151,6 @@ static int __vpu_alloc_dma(struct device *dev, struct vpu_buffer *buf)
 	if (!buf->virt)
 		return -ENOMEM;
 
-	if (buf->recorder) {
-		if (buf->label)
-			imx_mur_long_new_and_add(buf->recorder, buf->length, buf->label);
-		else
-			imx_mur_long_add(buf->recorder, buf->length);
-	}
 	buf->dev = dev;
 
 	return 0;
@@ -166,13 +160,6 @@ void vpu_free_dma(struct vpu_buffer *buf)
 {
 	if (!buf->virt || !buf->dev)
 		return;
-
-	if (buf->recorder) {
-		if (buf->label)
-			imx_mur_long_sub_and_del(buf->recorder, buf->length);
-		else
-			imx_mur_long_sub(buf->recorder, buf->length);
-	}
 
 	dma_free_coherent(buf->dev, buf->length, buf->virt, buf->phys);
 	buf->virt = NULL;
@@ -314,21 +301,22 @@ static void vpu_core_put_vpu(struct vpu_core *core)
 	core->vpu->put_vpu(core->vpu);
 }
 
+static void vpu_core_cancel_work(struct vpu_core *core);
+
 static int vpu_core_unregister(struct device *dev, struct vpu_core *core)
 {
 	list_del_init(&core->list);
+
+	if (core->workqueue) {
+		vpu_core_cancel_work(core);
+		destroy_workqueue(core->workqueue);
+		core->workqueue = NULL;
+	}
 
 	vpu_core_put_vpu(core);
 	core->vpu = NULL;
 	vfree(core->msg_buffer);
 	core->msg_buffer = NULL;
-
-	if (core->workqueue) {
-		cancel_work_sync(&core->msg_work);
-		cancel_delayed_work_sync(&core->msg_delayed_work);
-		destroy_workqueue(core->workqueue);
-		core->workqueue = NULL;
-	}
 
 	return 0;
 }
@@ -575,7 +563,6 @@ static int vpu_core_parse_dt(struct vpu_core *core, struct device_node *np)
 	}
 	core->fw.phys = res.start;
 	core->fw.length = resource_size(&res);
-	imx_mur_long_new_and_add(core->vpu->recorder, core->fw.length, "fw");
 
 	of_node_put(node);
 
@@ -591,7 +578,6 @@ static int vpu_core_parse_dt(struct vpu_core *core, struct device_node *np)
 	}
 	core->rpc.phys = res.start;
 	core->rpc.length = resource_size(&res);
-	imx_mur_long_new_and_add(core->vpu->recorder, core->rpc.length, "rpc");
 
 	if (core->rpc.length < core->res->rpc_size + core->res->fwlog_size) {
 		dev_err(core->dev, "the rpc-region <%pad, 0x%x> is not enough\n",
@@ -703,7 +689,6 @@ static int vpu_core_probe(struct platform_device *pdev)
 	pm_runtime_enable(dev);
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret) {
-		pm_runtime_put_noidle(dev);
 		pm_runtime_set_suspended(dev);
 		goto err_runtime_disable;
 	}
@@ -731,6 +716,8 @@ static void vpu_core_remove(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct vpu_core *core = platform_get_drvdata(pdev);
 	int ret;
+
+	WARN_ON(!list_empty(&core->instances));
 
 	vpu_core_remove_dbgfs_file(core);
 	ret = pm_runtime_resume_and_get(dev);
@@ -882,6 +869,7 @@ static struct platform_driver amphion_vpu_core_driver = {
 	.remove_new = vpu_core_remove,
 	.driver = {
 		.name = "amphion-vpu-core",
+		.suppress_bind_attrs = true,
 		.of_match_table = vpu_core_dt_match,
 		.pm = &vpu_core_pm_ops,
 	},

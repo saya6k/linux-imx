@@ -138,7 +138,6 @@ static int vpu_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_vpu_media;
 	vpu->debugfs = debugfs_create_dir("amphion_vpu", NULL);
-	vpu->recorder = imx_mur_create_node(NULL, "amphion-vpu");
 
 	of_platform_populate(dev->of_node, NULL, NULL, dev);
 
@@ -174,7 +173,6 @@ static void vpu_remove(struct platform_device *pdev)
 	media_device_cleanup(&vpu->mdev);
 	v4l2_device_unregister(&vpu->v4l2_dev);
 	mutex_destroy(&vpu->lock);
-	imx_mur_destroy_node(vpu->recorder);
 }
 
 static int __maybe_unused vpu_runtime_resume(struct device *dev)
@@ -232,6 +230,7 @@ static struct platform_driver amphion_vpu_driver = {
 	.remove_new = vpu_remove,
 	.driver = {
 		.name = "amphion-vpu",
+		.suppress_bind_attrs = true,
 		.of_match_table = vpu_dt_match,
 		.pm = &vpu_pm_ops,
 	},

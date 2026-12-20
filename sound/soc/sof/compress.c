@@ -247,7 +247,7 @@ static int sof_compr_set_params(struct snd_soc_component *component,
 	sstream->sampling_rate = params->codec.sample_rate;
 	sstream->channels = params->codec.ch_out;
 	sstream->sample_container_bytes = pcm->params.sample_container_bytes;
-	sstream->posn_offset = sdev->stream_box.offset + ipc_params_reply.posn_offset;
+	sstream->codec_params = params->codec;
 
 	spcm->prepared[cstream->direction] = true;
 
@@ -260,9 +260,10 @@ out:
 static int sof_compr_get_params(struct snd_soc_component *component,
 				struct snd_compr_stream *cstream, struct snd_codec *params)
 {
-	/* TODO: we don't query the supported codecs for now, if the
-	 * application asks for an unsupported codec the set_params() will fail.
-	 */
+	struct sof_compr_stream *sstream = cstream->runtime->private_data;
+
+	*params = sstream->codec_params;
+
 	return 0;
 }
 
@@ -372,83 +373,14 @@ static int sof_compr_pointer(struct snd_soc_component *component,
 	if (!spcm)
 		return -EINVAL;
 
+	if (!sstream->channels || !sstream->sample_container_bytes)
+		return -EBUSY;
+
 	tstamp->sampling_rate = sstream->sampling_rate;
 	tstamp->copied_total = sstream->copied_total;
 	tstamp->pcm_io_frames = div_u64(spcm->stream[cstream->direction].posn.dai_posn,
 					sstream->channels * sstream->sample_container_bytes);
 
-	return 0;
-}
-
-static int sof_compr_get_caps(struct snd_soc_component *component,
-			      struct snd_compr_stream *cstream,
-			      struct snd_compr_caps *caps)
-{
-	caps->num_codecs = 3;
-	caps->min_fragment_size = 3840;
-	caps->max_fragment_size = 3840;
-	caps->min_fragments = 2;
-	caps->max_fragments = 2;
-	caps->codecs[0] = SND_AUDIOCODEC_MP3;
-	caps->codecs[1] = SND_AUDIOCODEC_AAC;
-	caps->codecs[2] = SND_AUDIOCODEC_PCM;
-
-	return 0;
-}
-
-static struct snd_compr_codec_caps caps_pcm = {
-	.num_descriptors = 1,
-	.descriptor[0].max_ch = 2,
-	.descriptor[0].sample_rates[0] = 48000,
-	.descriptor[0].num_sample_rates = 1,
-	.descriptor[0].bit_rate = {1536, 3072},
-	.descriptor[0].num_bitrates = 2,
-	.descriptor[0].profiles = SND_AUDIOPROFILE_PCM,
-	.descriptor[0].modes = 0,
-	.descriptor[0].formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE,
-};
-
-static struct snd_compr_codec_caps caps_mp3 = {
-	.num_descriptors = 1,
-	.descriptor[0].max_ch = 2,
-	.descriptor[0].sample_rates[0] = 48000,
-	.descriptor[0].num_sample_rates = 1,
-	.descriptor[0].bit_rate = {32, 40, 48, 56, 64, 80, 96, 112, 224, 256, 320},
-	.descriptor[0].num_bitrates = 11,
-	.descriptor[0].profiles = 0,
-	.descriptor[0].modes = SND_AUDIOCHANMODE_MP3_STEREO,
-	.descriptor[0].formats = 0,
-};
-
-static struct snd_compr_codec_caps caps_aac = {
-	.num_descriptors = 1,
-	.descriptor[0].max_ch = 2,
-	.descriptor[0].sample_rates[0] = 48000,
-	.descriptor[0].num_sample_rates = 1,
-	.descriptor[0].bit_rate = {128, 192},
-	.descriptor[0].num_bitrates = 2,
-	.descriptor[0].profiles = 0,
-	.descriptor[0].modes = 0,
-	.descriptor[0].formats = SND_AUDIOSTREAMFORMAT_MP4ADTS | SND_AUDIOSTREAMFORMAT_MP2ADTS,
-};
-
-static int sof_compr_get_codec_caps(struct snd_soc_component *component,
-				    struct snd_compr_stream *cstream,
-				    struct snd_compr_codec_caps *codec)
-{
-	switch (codec->codec) {
-	case SND_AUDIOCODEC_MP3:
-		*codec = caps_mp3;
-		break;
-	case SND_AUDIOCODEC_AAC:
-		*codec = caps_aac;
-		break;
-	case SND_AUDIOCODEC_PCM:
-		*codec = caps_pcm;
-		break;
-	default:
-		return -EINVAL;
-	}
 	return 0;
 }
 
@@ -460,7 +392,5 @@ struct snd_compress_ops sof_compressed_ops = {
 	.trigger	= sof_compr_trigger,
 	.pointer	= sof_compr_pointer,
 	.copy		= sof_compr_copy,
-	.get_caps	= sof_compr_get_caps,
-	.get_codec_caps	= sof_compr_get_codec_caps,
 };
 EXPORT_SYMBOL(sof_compressed_ops);

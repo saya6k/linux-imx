@@ -7,7 +7,6 @@
  *
  */
 
-#include <linux/arm-smccc.h>
 #include <linux/err.h>
 #include <linux/firmware/imx/ipc.h>
 #include <linux/firmware/imx/sci.h>
@@ -21,9 +20,6 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 
-#include <xen/xen.h>
-
-#define FSL_HVC_SC                      0xC6000000
 #define SCU_MU_CHAN_NUM		8
 #define MAX_RX_TIMEOUT		(msecs_to_jiffies(3000))
 
@@ -85,6 +81,17 @@ static int imx_sc_linux_errmap[IMX_SC_ERR_LAST] = {
 };
 
 static struct imx_sc_ipc *imx_sc_ipc_handle;
+
+static void imx_scu_free_mbox_chan(void *data)
+{
+	mbox_free_channel(data);
+}
+
+static void imx_scu_clear_handle(void *data)
+{
+	if (imx_sc_ipc_handle == data)
+		imx_sc_ipc_handle = NULL;
+}
 
 static inline int imx_sc_to_linux_errno(int errno)
 {
@@ -209,7 +216,6 @@ int imx_scu_call_rpc(struct imx_sc_ipc *sc_ipc, void *msg, bool have_resp)
 {
 	uint8_t saved_svc, saved_func;
 	struct imx_sc_rpc_msg *hdr;
-	struct arm_smccc_res res;
 	int ret;
 
 	if (WARN_ON(!sc_ipc || !msg))
@@ -224,45 +230,33 @@ int imx_scu_call_rpc(struct imx_sc_ipc *sc_ipc, void *msg, bool have_resp)
 		saved_func = ((struct imx_sc_rpc_msg *)msg)->func;
 	}
 	sc_ipc->count = 0;
-	sc_ipc->rx_size = 0;
-	if (xen_initial_domain()) {
-		arm_smccc_hvc(FSL_HVC_SC, (uint64_t)msg, !have_resp, 0, 0, 0,
-			      0, 0, &res);
-		if (res.a0)
-			printk("Error FSL_HVC_SC %ld\n", res.a0);
+	ret = imx_scu_ipc_write(sc_ipc, msg);
+	if (ret < 0) {
+		dev_err(sc_ipc->dev, "RPC send msg failed: %d\n", ret);
+		goto out;
+	}
 
-		ret = res.a0;
-
-	} else {
-		ret = imx_scu_ipc_write(sc_ipc, msg);
-		if (ret < 0) {
-			dev_err(sc_ipc->dev, "RPC send msg failed: %d\n", ret);
-			goto out;
+	if (have_resp) {
+		if (!wait_for_completion_timeout(&sc_ipc->done,
+						 MAX_RX_TIMEOUT)) {
+			dev_err(sc_ipc->dev, "RPC send msg timeout\n");
+			mutex_unlock(&sc_ipc->lock);
+			return -ETIMEDOUT;
 		}
 
-		if (have_resp) {
-			if (!wait_for_completion_timeout(&sc_ipc->done,
-							 MAX_RX_TIMEOUT)) {
-				dev_err(sc_ipc->dev, "RPC send msg timeout\n");
-				mutex_unlock(&sc_ipc->lock);
-				return -ETIMEDOUT;
-			}
-
-			/* response status is stored in hdr->func field */
-			hdr = msg;
-			ret = hdr->func;
-
-			/*
-			 * Some special SCU firmware APIs do NOT have return value
-			 * in hdr->func, but they do have response data, those special
-			 * APIs are defined as void function in SCU firmware, so they
-			 * should be treated as return success always.
-			 */
-			if ((saved_svc == IMX_SC_RPC_SVC_MISC) &&
-				(saved_func == IMX_SC_MISC_FUNC_UNIQUE_ID ||
-				 saved_func == IMX_SC_MISC_FUNC_GET_BUTTON_STATUS))
-				ret = 0;
-		}
+		/* response status is stored in hdr->func field */
+		hdr = msg;
+		ret = hdr->func;
+		/*
+		 * Some special SCU firmware APIs do NOT have return value
+		 * in hdr->func, but they do have response data, those special
+		 * APIs are defined as void function in SCU firmware, so they
+		 * should be treated as return success always.
+		 */
+		if ((saved_svc == IMX_SC_RPC_SVC_MISC) &&
+			(saved_func == IMX_SC_MISC_FUNC_UNIQUE_ID ||
+			 saved_func == IMX_SC_MISC_FUNC_GET_BUTTON_STATUS))
+			ret = 0;
 	}
 
 out:
@@ -338,6 +332,11 @@ static int imx_scu_probe(struct platform_device *pdev)
 		dev_dbg(dev, "request mbox chan %s\n", chan_name);
 		/* chan_name is not used anymore by framework */
 		kfree(chan_name);
+
+		ret = devm_add_action_or_reset(dev, imx_scu_free_mbox_chan,
+					       sc_chan->ch);
+		if (ret)
+			return ret;
 	}
 
 	sc_ipc->dev = dev;
@@ -345,6 +344,9 @@ static int imx_scu_probe(struct platform_device *pdev)
 	init_completion(&sc_ipc->done);
 
 	imx_sc_ipc_handle = sc_ipc;
+	ret = devm_add_action_or_reset(dev, imx_scu_clear_handle, sc_ipc);
+	if (ret)
+		return ret;
 
 	ret = imx_scu_soc_init(dev);
 	if (ret)
@@ -357,7 +359,11 @@ static int imx_scu_probe(struct platform_device *pdev)
 
 	dev_info(dev, "NXP i.MX SCU Initialized\n");
 
-	return devm_of_platform_populate(dev);
+	ret = devm_of_platform_populate(dev);
+	if (ret)
+		of_platform_depopulate(dev);
+
+	return ret;
 }
 
 static const struct of_device_id imx_scu_match[] = {

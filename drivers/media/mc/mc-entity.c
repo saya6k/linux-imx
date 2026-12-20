@@ -209,16 +209,11 @@ int media_entity_pads_init(struct media_entity *entity, u16 num_pads,
 		mutex_lock(&mdev->graph_mutex);
 
 	media_entity_for_each_pad(entity, iter) {
-		const u32 pad_flags = iter->flags & (MEDIA_PAD_FL_SINK |
-						     MEDIA_PAD_FL_SOURCE |
-						     MEDIA_PAD_FL_INTERNAL);
-
 		iter->entity = entity;
 		iter->index = i++;
 
-		if (pad_flags != MEDIA_PAD_FL_SINK &&
-		    pad_flags != (MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_INTERNAL) &&
-		    pad_flags != MEDIA_PAD_FL_SOURCE) {
+		if (hweight32(iter->flags & (MEDIA_PAD_FL_SINK |
+					     MEDIA_PAD_FL_SOURCE)) != 1) {
 			ret = -EINVAL;
 			break;
 		}
@@ -696,7 +691,7 @@ done:
 		 * (already discovered through iterating over links) and pads
 		 * not internally connected.
 		 */
-		if (origin == local || !local->num_links ||
+		if (origin == local || local->num_links ||
 		    !media_entity_has_pad_interdep(origin->entity, origin->index,
 						   local->index))
 			continue;
@@ -1123,8 +1118,7 @@ int media_get_pad_index(struct media_entity *entity, u32 pad_type,
 
 	for (i = 0; i < entity->num_pads; i++) {
 		if ((entity->pads[i].flags &
-		     (MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_SOURCE |
-		      MEDIA_PAD_FL_INTERNAL)) != pad_type)
+		     (MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_SOURCE)) != pad_type)
 			continue;
 
 		if (entity->pads[i].sig_type == sig_type)
@@ -1153,9 +1147,6 @@ media_create_pad_link(struct media_entity *source, u16 source_pad,
 	if (WARN_ON(!(source->pads[source_pad].flags & MEDIA_PAD_FL_SOURCE)))
 		return -EINVAL;
 	if (WARN_ON(!(sink->pads[sink_pad].flags & MEDIA_PAD_FL_SINK)))
-		return -EINVAL;
-	if (WARN_ON(source->pads[source_pad].flags & MEDIA_PAD_FL_INTERNAL) ||
-	    WARN_ON(sink->pads[sink_pad].flags & MEDIA_PAD_FL_INTERNAL))
 		return -EINVAL;
 
 	link = media_add_link(&source->links);

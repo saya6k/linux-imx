@@ -37,7 +37,7 @@ config ARM_GIC_V3
 	select IRQ_DOMAIN_HIERARCHY
 	select PARTITION_PERCPU
 	select GENERIC_IRQ_EFFECTIVE_AFF_MASK if SMP
-	select HAVE_ARM_SMCCC_DISCOVERY
+	select HAVE_ARM_SMCCC_DISCOVERY if ARM64
 
 config ARM_GIC_V3_ITS
 	bool
@@ -420,16 +420,6 @@ config STM32_EXTI
 	select IRQ_DOMAIN
 	select GENERIC_IRQ_CHIP
 
-config GIC_GENTLE_CONFIG
-	bool "GIC gentle configuration"
-	default n
-	depends on ARM_GIC_V3 && OF_IRQ
-	help
-	  If this flag is set, GIC driver will not disable SPIs and not
-	  change SPIs' affinity for interrupts that are not explicitly
-	  enabled in the device tree.
-	  Say 'n' if you're unsure.
-
 config QCOM_IRQ_COMBINER
 	bool "QCOM IRQ combiner support"
 	depends on ARCH_QCOM && ACPI
@@ -498,7 +488,7 @@ config CSKY_APB_INTC
 	  the controller's register.
 
 config IMX_IRQSTEER
-	tristate "i.MX IRQSTEER support"
+	bool "i.MX IRQSTEER support"
 	depends on ARCH_MXC || COMPILE_TEST
 	default ARCH_MXC
 	select IRQ_DOMAIN

@@ -33,9 +33,6 @@
 #include <linux/kmemleak.h>
 #define CREATE_TRACE_POINTS
 #include "optee_trace.h"
-#if defined(CONFIG_HAVE_IMX_BUSFREQ)
-#include <linux/busfreq-imx.h>
-#endif
 
 /*
  * This file implement the SMC ABI used when communicating with secure world
@@ -930,16 +927,6 @@ static int optee_smc_do_call_with_arg(struct tee_context *ctx,
 	}
 	/* Initialize waiter */
 	optee_cq_wait_init(&optee->call_queue, &w, system_thread);
-
-#if defined(CONFIG_HAVE_IMX_BUSFREQ)
-	/*
-	 * Request Busfreq to HIGH to prevent DDR self-refresh while
-	 * executing Secure stuff.
-	 */
-	if (optee->smc.sec_caps & OPTEE_SMC_SEC_CAP_IMX_BUSFREQ)
-		request_bus_freq(BUS_FREQ_HIGH);
-#endif
-
 	while (true) {
 		struct arm_smccc_res res;
 
@@ -969,15 +956,6 @@ static int optee_smc_do_call_with_arg(struct tee_context *ctx,
 	}
 
 	optee_rpc_finalize_call(&call_ctx);
-
-#if defined(CONFIG_HAVE_IMX_BUSFREQ)
-	/*
-	 * Release Busfreq from HIGH
-	 */
-	if (optee->smc.sec_caps & OPTEE_SMC_SEC_CAP_IMX_BUSFREQ)
-		release_bus_freq(BUS_FREQ_HIGH);
-#endif
-
 	/*
 	 * We're done with our thread in secure world, if there's any
 	 * thread waiters wake up one.
@@ -1294,9 +1272,8 @@ static void optee_msg_get_os_revision(optee_invoke_fn *invoke_fn)
 		  &res.smccc);
 
 	if (res.result.build_id)
-		pr_info("revision %lu.%lu (%0*lx)", res.result.major,
-			res.result.minor, (int)sizeof(res.result.build_id) * 2,
-			res.result.build_id);
+		pr_info("revision %lu.%lu (%08lx)", res.result.major,
+			res.result.minor, res.result.build_id);
 	else
 		pr_info("revision %lu.%lu", res.result.major, res.result.minor);
 }
@@ -1704,11 +1681,6 @@ static int optee_probe(struct platform_device *pdev)
 		goto err_free_pool;
 	}
 
-#if defined(CONFIG_HAVE_IMX_BUSFREQ)
-	if (of_find_compatible_node(NULL, NULL, "fsl,imx_busfreq"))
-		sec_caps |= OPTEE_SMC_SEC_CAP_IMX_BUSFREQ;
-#endif
-
 	optee->ops = &optee_ops;
 	optee->smc.invoke_fn = invoke_fn;
 	optee->smc.sec_caps = sec_caps;
@@ -1733,14 +1705,6 @@ static int optee_probe(struct platform_device *pdev)
 	optee->supp_teedev = teedev;
 
 	optee_set_dev_group(optee);
-
-	rc = tee_device_register(optee->teedev);
-	if (rc)
-		goto err_unreg_supp_teedev;
-
-	rc = tee_device_register(optee->supp_teedev);
-	if (rc)
-		goto err_unreg_supp_teedev;
 
 	optee_cq_init(&optee->call_queue, thread_count);
 	optee_supp_init(&optee->supp);
@@ -1798,6 +1762,14 @@ static int optee_probe(struct platform_device *pdev)
 	if (optee->smc.sec_caps & OPTEE_SMC_SEC_CAP_DYNAMIC_SHM)
 		pr_info("dynamic shared memory is enabled\n");
 
+	rc = tee_device_register(optee->teedev);
+	if (rc)
+		goto err_disable_shm_cache;
+
+	rc = tee_device_register(optee->supp_teedev);
+	if (rc)
+		goto err_disable_shm_cache;
+
 	rc = optee_enumerate_devices(PTA_CMD_GET_DEVICES);
 	if (rc)
 		goto err_disable_shm_cache;
@@ -1824,7 +1796,6 @@ err_supp_uninit:
 	optee_shm_arg_cache_uninit(optee);
 	optee_supp_uninit(&optee->supp);
 	mutex_destroy(&optee->call_queue.mutex);
-err_unreg_supp_teedev:
 	tee_device_unregister(optee->supp_teedev);
 err_unreg_teedev:
 	tee_device_unregister(optee->teedev);

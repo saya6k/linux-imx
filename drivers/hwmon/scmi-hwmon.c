@@ -151,34 +151,7 @@ static int scmi_hwmon_thermal_get_temp(struct thermal_zone_device *tz,
 	return ret;
 }
 
-static int scmi_hwmon_thermal_change_mode(struct thermal_zone_device *tz,
-					  enum thermal_device_mode new_mode)
-{
-	int ret;
-	u32 config;
-	enum thermal_device_mode cur_mode = THERMAL_DEVICE_DISABLED;
-	struct scmi_thermal_sensor *th_sensor = thermal_zone_device_priv(tz);
-
-	ret = sensor_ops->config_get(th_sensor->ph, th_sensor->info->id, &config);
-	if (ret)
-		return ret;
-
-	if (config & BIT(0))
-		cur_mode = THERMAL_DEVICE_ENABLED;
-
-	if (cur_mode == new_mode)
-		return 0;
-
-	if (new_mode == THERMAL_DEVICE_ENABLED)
-		config |= SCMI_SENS_CFG_SENSOR_ENABLED_MASK;
-	else
-		config &= ~SCMI_SENS_CFG_SENSOR_ENABLED_MASK;
-
-	return sensor_ops->config_set(th_sensor->ph, th_sensor->info->id, config);
-}
-
 static const struct thermal_zone_device_ops scmi_hwmon_thermal_ops = {
-	.change_mode = scmi_hwmon_thermal_change_mode,
 	.get_temp = scmi_hwmon_thermal_get_temp,
 };
 
@@ -255,8 +228,8 @@ static int scmi_thermal_sensor_register(struct device *dev,
 
 static int scmi_hwmon_probe(struct scmi_device *sdev)
 {
-	int i, idx;
 	u16 nr_sensors;
+	int i, idx, ret;
 	enum hwmon_sensor_types type;
 	struct scmi_sensors *scmi_sensors;
 	const struct scmi_sensor_info *sensor;
@@ -324,8 +297,12 @@ static int scmi_hwmon_probe(struct scmi_device *sdev)
 		if (!nr_count[type])
 			continue;
 
-		scmi_hwmon_add_chan_info(scmi_hwmon_chan, dev, nr_count[type],
-					 type, hwmon_attributes[type]);
+		ret = scmi_hwmon_add_chan_info(scmi_hwmon_chan, dev,
+					       nr_count[type], type,
+					       hwmon_attributes[type]);
+		if (ret)
+			return ret;
+
 		*ptr_scmi_ci++ = scmi_hwmon_chan++;
 
 		scmi_sensors->info[type] =
@@ -360,8 +337,6 @@ static int scmi_hwmon_probe(struct scmi_device *sdev)
 		return PTR_ERR(hwdev);
 
 	for (i = 0; i < nr_count_temp; i++) {
-		int ret;
-
 		sensor = *(scmi_sensors->info[hwmon_temp] + i);
 		if (!sensor)
 			continue;

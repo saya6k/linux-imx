@@ -117,8 +117,7 @@ struct thermal_soc_data {
 static struct thermal_trip trips[] = {
 	[IMX_TRIP_PASSIVE]  = { .type = THERMAL_TRIP_PASSIVE,
 				.flags = THERMAL_TRIP_FLAG_RW_TEMP },
-	[IMX_TRIP_CRITICAL] = { .type = THERMAL_TRIP_CRITICAL,
-				.flags = THERMAL_TRIP_FLAG_RW_TEMP },
+	[IMX_TRIP_CRITICAL] = { .type = THERMAL_TRIP_CRITICAL },
 };
 
 static struct thermal_soc_data thermal_imx6q_data = {
@@ -342,21 +341,12 @@ static int imx_set_trip_temp(struct thermal_zone_device *tz,
 	if (ret < 0)
 		return ret;
 
-	if (trip->type == THERMAL_TRIP_CRITICAL) {
-		if (temp > (data->temp_max - (1000 * 5)))
-			return -EINVAL;
-		trips[IMX_TRIP_CRITICAL].temperature = temp;
-		if (data->socdata->version == TEMPMON_IMX6SX)
-			imx_set_panic_temp(data, temp);
-	}
+	/* do not allow passive to be set higher than critical */
+	if (temp < 0 || temp > trips[IMX_TRIP_CRITICAL].temperature)
+		return -EINVAL;
 
-
-	if (trip->type == THERMAL_TRIP_PASSIVE) {
-		if (temp < 0 || temp > trips[IMX_TRIP_CRITICAL].temperature)
-			return -EINVAL;
-		trips[IMX_TRIP_PASSIVE].temperature = temp;
-		imx_set_alarm_temp(data, temp);
-	}
+	imx_set_alarm_temp(data, temp);
+	trips[IMX_TRIP_PASSIVE].temperature = temp;
 
 	pm_runtime_put(data->dev);
 
@@ -842,12 +832,12 @@ static int imx_thermal_runtime_resume(struct device *dev)
 	ret = regmap_write(map, socdata->sensor_ctrl + REG_CLR,
 			   socdata->power_down_mask);
 	if (ret)
-		return ret;
+		goto disable_clk;
 
 	ret = regmap_write(map, socdata->sensor_ctrl + REG_SET,
 			   socdata->measure_temp_mask);
 	if (ret)
-		return ret;
+		goto disable_clk;
 
 	/*
 	 * According to the temp sensor designers, it may require up to ~17us
@@ -856,6 +846,11 @@ static int imx_thermal_runtime_resume(struct device *dev)
 	usleep_range(20, 50);
 
 	return 0;
+
+disable_clk:
+	clk_disable_unprepare(data->thermal_clk);
+
+	return ret;
 }
 
 static const struct dev_pm_ops imx_thermal_pm_ops = {

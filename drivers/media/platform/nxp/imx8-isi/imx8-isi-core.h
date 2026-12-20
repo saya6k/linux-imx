@@ -11,6 +11,7 @@
 #define __MXC_ISI_CORE_H__
 
 #include <linux/list.h>
+#include <linux/math.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
@@ -158,12 +159,7 @@ struct mxc_gasket_ops {
 enum model {
 	MXC_ISI_IMX8MN,
 	MXC_ISI_IMX8MP,
-	MXC_ISI_IMX8QM,
-	MXC_ISI_IMX8QXP,
-	MXC_ISI_IMX8ULP,
-	MXC_ISI_IMX91,
 	MXC_ISI_IMX93,
-	MXC_ISI_IMX95,
 };
 
 struct mxc_isi_plat_data {
@@ -178,8 +174,6 @@ struct mxc_isi_plat_data {
 	unsigned int num_clks;
 	bool buf_active_reverse;
 	bool has_36bit_dma;
-	bool raw32_chan_cfg;
-	bool buf_max_size;
 };
 
 struct mxc_isi_dma_buffer {
@@ -189,10 +183,7 @@ struct mxc_isi_dma_buffer {
 };
 
 struct mxc_isi_input {
-	u64				enabled_streams;
-	/* Counter per stream */
-	unsigned int			*enabled_count;
-	bool				connected;
+	unsigned int			enable_count;
 };
 
 struct mxc_isi_crossbar {
@@ -266,10 +257,6 @@ struct mxc_isi_pipe {
 	u8				acquired_res;
 	u8				chained_res;
 	bool				chained;
-	bool				bypass;
-
-	/* Virtual channel ID for the ISI channel */
-	u8				vc;
 };
 
 struct mxc_isi_m2m {
@@ -311,7 +298,6 @@ struct mxc_isi_dev {
 
 extern const struct mxc_gasket_ops mxc_imx8_gasket_ops;
 extern const struct mxc_gasket_ops mxc_imx93_gasket_ops;
-extern const struct mxc_gasket_ops mxc_imx95_gasket_ops;
 
 int mxc_isi_crossbar_init(struct mxc_isi_dev *isi);
 void mxc_isi_crossbar_cleanup(struct mxc_isi_crossbar *xbar);
@@ -357,8 +343,6 @@ int mxc_isi_video_buffer_prepare(struct mxc_isi_dev *isi, struct vb2_buffer *vb2
 #ifdef CONFIG_VIDEO_IMX8_ISI_M2M
 int mxc_isi_m2m_register(struct mxc_isi_dev *isi, struct v4l2_device *v4l2_dev);
 int mxc_isi_m2m_unregister(struct mxc_isi_dev *isi);
-void mxc_isi_m2m_suspend(struct mxc_isi_pipe *pipe);
-int mxc_isi_m2m_resume(struct mxc_isi_pipe *pipe);
 #else
 static inline int mxc_isi_m2m_register(struct mxc_isi_dev *isi,
 				       struct v4l2_device *v4l2_dev)
@@ -366,15 +350,6 @@ static inline int mxc_isi_m2m_register(struct mxc_isi_dev *isi,
 	return 0;
 }
 static inline int mxc_isi_m2m_unregister(struct mxc_isi_dev *isi)
-{
-	return 0;
-}
-
-static inline void mxc_isi_m2m_suspend(struct mxc_isi_pipe *pipe)
-{
-}
-
-static inline int mxc_isi_m2m_resume(struct mxc_isi_pipe *pipe)
 {
 	return 0;
 }
@@ -387,7 +362,7 @@ void mxc_isi_channel_get(struct mxc_isi_pipe *pipe);
 void mxc_isi_channel_put(struct mxc_isi_pipe *pipe);
 void mxc_isi_channel_enable(struct mxc_isi_pipe *pipe);
 void mxc_isi_channel_disable(struct mxc_isi_pipe *pipe);
-int mxc_isi_channel_chain(struct mxc_isi_pipe *pipe, bool bypass);
+int mxc_isi_channel_chain(struct mxc_isi_pipe *pipe);
 void mxc_isi_channel_unchain(struct mxc_isi_pipe *pipe);
 
 void mxc_isi_channel_config(struct mxc_isi_pipe *pipe,
@@ -413,9 +388,6 @@ void mxc_isi_channel_set_inbuf(struct mxc_isi_pipe *pipe, dma_addr_t dma_addr);
 void mxc_isi_channel_set_outbuf(struct mxc_isi_pipe *pipe,
 				const dma_addr_t dma_addrs[3],
 				enum mxc_isi_buf_id buf_id);
-void mxc_isi_channel_set_max_size(struct mxc_isi_pipe *pipe,
-				  const struct v4l2_pix_format_mplane *pix,
-				  const bool buf_max_size);
 
 u32 mxc_isi_channel_irq_status(struct mxc_isi_pipe *pipe, bool clear);
 void mxc_isi_channel_irq_clear(struct mxc_isi_pipe *pipe);
@@ -431,5 +403,20 @@ static inline void mxc_isi_debug_cleanup(struct mxc_isi_dev *isi)
 {
 }
 #endif
+
+/*
+ * ISI scaling engine works in two parts: it performs pre-decimation of
+ * the image followed by bilinear filtering to achieve the desired
+ * downscaling factor.
+ *
+ * The decimation filter provides a maximum downscaling factor of 8, and
+ * the subsequent bilinear filter provides a maximum downscaling factor
+ * of 2. Combined, the maximum scaling factor can be up to 16.
+ */
+static inline unsigned int
+mxc_isi_clamp_downscale_16(unsigned int val, unsigned int max_val)
+{
+	return clamp(val, max(1U, DIV_ROUND_UP(max_val, 16)), max_val);
+}
 
 #endif /* __MXC_ISI_CORE_H__ */

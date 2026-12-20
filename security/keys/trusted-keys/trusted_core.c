@@ -82,8 +82,6 @@ static int datablob_parse(char **datablob, struct trusted_key_payload *p)
 	int key_cmd;
 	char *c;
 
-	p->is_hw_bound = !HW_BOUND_KEY;
-
 	/* main command */
 	c = strsep(datablob, " \t");
 	if (!c)
@@ -99,13 +97,6 @@ static int datablob_parse(char **datablob, struct trusted_key_payload *p)
 		if (ret < 0 || keylen < MIN_KEY_SIZE || keylen > MAX_KEY_SIZE)
 			return -EINVAL;
 		p->key_len = keylen;
-		do {
-			/* Second argument onwards,
-			 * determine if tied to HW */
-			c = strsep(datablob, " \t");
-			if ((c != NULL) && (strcmp(c, "hw") == 0))
-				p->is_hw_bound = HW_BOUND_KEY;
-		} while (c != NULL);
 		ret = Opt_new;
 		break;
 	case Opt_load:
@@ -119,13 +110,6 @@ static int datablob_parse(char **datablob, struct trusted_key_payload *p)
 		ret = hex2bin(p->blob, c, p->blob_len);
 		if (ret < 0)
 			return -EINVAL;
-		do {
-			/* Second argument onwards,
-			 * determine if tied to HW */
-			c = strsep(datablob, " \t");
-			if ((c != NULL) && (strcmp(c, "hw") == 0))
-				p->is_hw_bound = HW_BOUND_KEY;
-		} while (c != NULL);
 		ret = Opt_load;
 		break;
 	case Opt_update:
@@ -378,14 +362,19 @@ static int __init init_trusted(void)
 		if (!get_random)
 			get_random = kernel_get_random;
 
+		static_call_update(trusted_key_seal, trusted_key_sources[i].ops->seal);
+		static_call_update(trusted_key_unseal, trusted_key_sources[i].ops->unseal);
+		static_call_update(trusted_key_get_random, get_random);
+		migratable = trusted_key_sources[i].ops->migratable;
+
 		ret = trusted_key_sources[i].ops->init();
 		if (!ret) {
-			static_call_update(trusted_key_seal, trusted_key_sources[i].ops->seal);
-			static_call_update(trusted_key_unseal, trusted_key_sources[i].ops->unseal);
-			static_call_update(trusted_key_get_random, get_random);
-
 			trusted_key_exit = trusted_key_sources[i].ops->exit;
-			migratable = trusted_key_sources[i].ops->migratable;
+		} else {
+			static_call_update(trusted_key_seal, NULL);
+			static_call_update(trusted_key_unseal, NULL);
+			static_call_update(trusted_key_get_random, NULL);
+			migratable = 0;
 		}
 
 		if (!ret || ret != -ENODEV)
@@ -406,6 +395,7 @@ static void __exit cleanup_trusted(void)
 {
 	if (trusted_key_exit)
 		(*trusted_key_exit)();
+	rcu_barrier();
 }
 
 late_initcall(init_trusted);

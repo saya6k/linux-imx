@@ -1292,6 +1292,9 @@ int spi_nor_prep_and_lock(struct spi_nor *nor)
 		ret = wait_event_killable(nor->rww.wait,
 					  spi_nor_rww_start_exclusive(nor));
 
+	if (ret)
+		spi_nor_unprep(nor);
+
 	return ret;
 }
 
@@ -1368,6 +1371,9 @@ static int spi_nor_prep_and_lock_pe(struct spi_nor *nor, loff_t start, size_t le
 	else
 		ret = wait_event_killable(nor->rww.wait,
 					  spi_nor_rww_start_pe(nor, start, len));
+
+	if (ret)
+		spi_nor_unprep(nor);
 
 	return ret;
 }
@@ -1447,6 +1453,9 @@ static int spi_nor_prep_and_lock_rd(struct spi_nor *nor, loff_t start, size_t le
 	else
 		ret = wait_event_killable(nor->rww.wait,
 					  spi_nor_rww_start_rd(nor, start, len));
+
+	if (ret)
+		spi_nor_unprep(nor);
 
 	return ret;
 }
@@ -2038,10 +2047,9 @@ static const struct flash_info *spi_nor_detect(struct spi_nor *nor)
 }
 
 /*
- * On Octal DTR capable flashes like Micron Xcella reads cannot start or
- * end at an odd address in Octal DTR mode. Extra bytes need to be read
- * at the start or end to make sure both the start address and length
- * remain even.
+ * On Octal DTR capable flashes, reads cannot start or end at an odd
+ * address in Octal DTR mode. Extra bytes need to be read at the start
+ * or end to make sure both the start address and length remain even.
  */
 static int spi_nor_octal_dtr_read(struct spi_nor *nor, loff_t from, size_t len,
 				  u_char *buf)
@@ -2102,12 +2110,6 @@ static int spi_nor_octal_dtr_read(struct spi_nor *nor, loff_t from, size_t len,
 	if (start + bytes_read == end)
 		ret -= end - (from + len);
 
-	/* Should not be possible. */
-	if (WARN_ON(ret < 0)) {
-		ret = -EIO;
-		goto out;
-	}
-
 	memcpy(buf, tmp_buf + (from - start), ret);
 out:
 	kfree(tmp_buf);
@@ -2135,6 +2137,7 @@ static int spi_nor_read(struct mtd_info *mtd, loff_t from, size_t len,
 			ret = spi_nor_octal_dtr_read(nor, addr, len, buf);
 		else
 			ret = spi_nor_read_data(nor, addr, len, buf);
+
 		if (ret == 0) {
 			/* We shouldn't see 0-length reads */
 			ret = -EIO;
@@ -2158,11 +2161,11 @@ read_err:
 }
 
 /*
- * On Octal DTR capable flashes like Micron Xcella the writes cannot start or
- * end at an odd address in Octal DTR mode. Extra 0xff bytes need to be appended
- * or prepended to make sure the start address and end address are even. 0xff is
- * used because on NOR flashes a program operation can only flip bits from 1 to
- * 0, not the other way round. 0 to 1 flip needs to happen via erases.
+ * On Octal DTR capable flashes, writes cannot start or end at an odd address
+ * in Octal DTR mode. Extra 0xff bytes need to be appended or prepended to
+ * make sure the start address and end address are even. 0xff is used because
+ * on NOR flashes a program operation can only flip bits from 1 to 0, not the
+ * other way round. 0 to 1 flip needs to happen via erases.
  */
 static int spi_nor_octal_dtr_write(struct spi_nor *nor, loff_t to, size_t len,
 				   const u8 *buf)
@@ -2213,10 +2216,6 @@ static int spi_nor_octal_dtr_write(struct spi_nor *nor, loff_t to, size_t len,
 	 */
 	if (start + bytes_written == end)
 		ret -= end - (to + len);
-
-	/* Should not be possible. */
-	if (WARN_ON(ret < 0))
-		ret = -EIO;
 
 out:
 	kfree(tmp_buf);
@@ -2426,7 +2425,7 @@ static int spi_nor_spimem_check_readop(struct spi_nor *nor,
 	/* convert the dummy cycles to the number of bytes */
 	op.dummy.nbytes = (read->num_mode_clocks + read->num_wait_states) *
 			  op.dummy.buswidth / 8;
-	if (spi_nor_protocol_is_dtr(nor->read_proto))
+	if (spi_nor_protocol_is_dtr(read->proto))
 		op.dummy.nbytes *= 2;
 
 	return spi_nor_spimem_check_op(nor, &op);

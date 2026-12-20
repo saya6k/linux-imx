@@ -221,18 +221,6 @@ config AHCI_IMX
 
 	  If unsure, say N.
 
-if AHCI_IMX
-
-config AHCI_IMX_PMP
-	bool "SATA Port Multiplier support on I.MX"
-	depends on SATA_PMP
-	default N
-	help
-	  This option enables support for the PMP on Freescale i.MX SoC's.
-
-	  If unsure, say N.
-endif # AHCI_IMX
-
 config AHCI_CEVA
 	tristate "CEVA AHCI SATA support"
 	depends on OF
@@ -340,13 +328,6 @@ config SATA_AHCI_SEATTLE
 	 This option enables support for AMD Seattle SATA host controller.
 
 	 If unsure, say N
-
-config SATA_INIC162X
-	tristate "Initio 162x SATA support (Very Experimental)"
-	depends on PCI
-	select SATA_HOST
-	help
-	  This option enables support for Initio 162x Serial ATA.
 
 config SATA_ACARD_AHCI
 	tristate "ACard AHCI variant (ATP 8620)"

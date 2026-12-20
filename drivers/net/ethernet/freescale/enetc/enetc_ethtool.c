@@ -2,17 +2,15 @@
 /* Copyright 2017-2019 NXP */
 
 #include <linux/ethtool_netlink.h>
-#include <linux/fsl/netc_global.h>
 #include <linux/net_tstamp.h>
 #include <linux/module.h>
-#include <linux/of.h>
-
-#include "enetc_pf.h"
+#include "enetc.h"
 
 static const u32 enetc_si_regs[] = {
 	ENETC_SIMR, ENETC_SIPMAR0, ENETC_SIPMAR1, ENETC_SICBDRMR,
 	ENETC_SICBDRSR,	ENETC_SICBDRBAR0, ENETC_SICBDRBAR1, ENETC_SICBDRPIR,
-	ENETC_SICBDRCIR, ENETC_SICBDRLENR, ENETC_SICAPR0, ENETC_SICAPR1
+	ENETC_SICBDRCIR, ENETC_SICBDRLENR, ENETC_SICAPR0, ENETC_SICAPR1,
+	ENETC_SIUEFDCR
 };
 
 static const u32 enetc_txbdr_regs[] = {
@@ -34,82 +32,41 @@ static const u32 enetc_port_regs[] = {
 	ENETC_PM0_CMD_CFG, ENETC_PM0_MAXFRM, ENETC_PM0_IF_MODE
 };
 
-static const u32 enetc4_port_regs[] = {
-	ENETC4_PMR, ENETC4_PPAUONTR, ENETC4_PPAUOFFTR, ENETC4_PSIPMMR,
-	ENETC4_PSIPVMR, ENETC4_PSIVLANFMR, ENETC4_PCAPR, ENETC4_PMCAPR,
-	ENETC4_PCR, ENETC4_PMAR0, ENETC4_PMAR1, ENETC4_PSR
-};
-
-static const u32 enetc4_mac_port_regs[] = {
-	ENETC4_PM_CMD_CFG(0), ENETC4_PM_PAUSE_QUANTA(0),
-	ENETC4_PM_PAUSE_THRESH(0), ENETC4_PM_MAXFRM(0), ENETC4_PM_IF_MODE(0)
-};
-
 static const u32 enetc_port_mm_regs[] = {
 	ENETC_MMCSR, ENETC_PFPMR, ENETC_PTCFPR(0), ENETC_PTCFPR(1),
 	ENETC_PTCFPR(2), ENETC_PTCFPR(3), ENETC_PTCFPR(4), ENETC_PTCFPR(5),
 	ENETC_PTCFPR(6), ENETC_PTCFPR(7),
 };
 
-static const u32 enetc4_port_mm_regs[] = {
-	ENETC4_MMCSR, ENETC4_PFPCR,
-};
-
-static int enetc_get_si_reglen(struct enetc_ndev_priv *priv)
+static int enetc_get_reglen(struct net_device *ndev)
 {
+	struct enetc_ndev_priv *priv = netdev_priv(ndev);
+	struct enetc_hw *hw = &priv->si->hw;
 	int len;
 
 	len = ARRAY_SIZE(enetc_si_regs);
 	len += ARRAY_SIZE(enetc_txbdr_regs) * priv->num_tx_rings;
 	len += ARRAY_SIZE(enetc_rxbdr_regs) * priv->num_rx_rings;
 
-	return len;
-}
+	if (hw->port)
+		len += ARRAY_SIZE(enetc_port_regs);
 
-static int enetc_get_reglen(struct net_device *ndev)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct enetc_si *si = priv->si;
-	int len;
-
-	len = enetc_get_si_reglen(priv);
-
-	if (enetc_si_is_pf(si)) {
-		if (is_enetc_rev1(si)) {
-			len += ARRAY_SIZE(enetc_port_regs);
-			if (!!(si->hw_features & ENETC_SI_F_QBU))
-				len += ARRAY_SIZE(enetc_port_mm_regs);
-		} else {
-			len += ARRAY_SIZE(enetc4_port_regs);
-			len += ARRAY_SIZE(enetc4_mac_port_regs);
-			if (!!(si->hw_features & ENETC_SI_F_QBU))
-				len += ARRAY_SIZE(enetc4_port_mm_regs);
-		}
-	}
+	if (hw->port && !!(priv->si->hw_features & ENETC_SI_F_QBU))
+		len += ARRAY_SIZE(enetc_port_mm_regs);
 
 	len *= sizeof(u32) * 2; /* store 2 entries per reg: addr and value */
 
 	return len;
 }
 
-static int enetc_ppm_get_reglen(struct net_device *ndev)
+static void enetc_get_regs(struct net_device *ndev, struct ethtool_regs *regs,
+			   void *regbuf)
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	int len;
-
-	len = enetc_get_si_reglen(priv);
-	len += ARRAY_SIZE(enetc4_port_regs);
-
-	len *= sizeof(u32) * 2;
-
-	return len;
-}
-
-static u32 *enetc_get_si_regs(struct enetc_ndev_priv *priv, u32 *buf)
-{
 	struct enetc_hw *hw = &priv->si->hw;
-	u32 addr;
+	u32 *buf = (u32 *)regbuf;
 	int i, j;
+	u32 addr;
 
 	for (i = 0; i < ARRAY_SIZE(enetc_si_regs); i++) {
 		*buf++ = enetc_si_regs[i];
@@ -134,69 +91,21 @@ static u32 *enetc_get_si_regs(struct enetc_ndev_priv *priv, u32 *buf)
 		}
 	}
 
-	return buf;
-}
-
-static void enetc_get_regs(struct net_device *ndev, struct ethtool_regs *regs,
-			   void *regbuf)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct enetc_si *si = priv->si;
-	struct enetc_hw *hw = &si->hw;
-	u32 *buf;
-	int i;
-
-	buf = enetc_get_si_regs(priv, (u32 *)regbuf);
-
-	if (!enetc_si_is_pf(si))
+	if (!hw->port)
 		return;
 
-	if (is_enetc_rev1(si)) {
-		for (i = 0; i < ARRAY_SIZE(enetc_port_regs); i++) {
-			*buf++ = enetc_port_regs[i];
-			*buf++ = enetc_port_rd(hw, enetc_port_regs[i]);
-		}
-
-		if (si->hw_features & ENETC_SI_F_QBU) {
-			for (i = 0; i < ARRAY_SIZE(enetc_port_mm_regs); i++) {
-				*buf++ = enetc_port_mm_regs[i];
-				*buf++ = enetc_port_rd(hw, enetc_port_mm_regs[i]);
-			}
-		}
-	} else {
-		for (i = 0; i < ARRAY_SIZE(enetc4_port_regs); i++) {
-			*buf++ = enetc4_port_regs[i];
-			*buf++ = enetc_port_rd(hw, enetc4_port_regs[i]);
-		}
-
-		for (i = 0; i < ARRAY_SIZE(enetc4_mac_port_regs); i++) {
-			*buf++ = enetc4_mac_port_regs[i];
-			*buf++ = enetc_port_rd(hw, enetc4_mac_port_regs[i]);
-		}
-
-		if (si->hw_features & ENETC_SI_F_QBU) {
-			for (i = 0; i < ARRAY_SIZE(enetc4_port_mm_regs); i++) {
-				*buf++ = enetc4_port_mm_regs[i];
-				*buf++ = enetc_port_rd(hw, enetc4_port_mm_regs[i]);
-			}
-		}
+	for (i = 0; i < ARRAY_SIZE(enetc_port_regs); i++) {
+		addr = ENETC_PORT_BASE + enetc_port_regs[i];
+		*buf++ = addr;
+		*buf++ = enetc_rd(hw, addr);
 	}
 
-}
-
-static void enetc_ppm_get_regs(struct net_device *ndev,
-			       struct ethtool_regs *regs, void *regbuf)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct enetc_hw *hw = &priv->si->hw;
-	u32 *buf;
-	int i;
-
-	buf = enetc_get_si_regs(priv, (u32 *)regbuf);
-
-	for (i = 0; i < ARRAY_SIZE(enetc4_port_regs); i++) {
-		*buf++ = enetc4_port_regs[i];
-		*buf++ = enetc_port_rd(hw, enetc4_port_regs[i]);
+	if (priv->si->hw_features & ENETC_SI_F_QBU) {
+		for (i = 0; i < ARRAY_SIZE(enetc_port_mm_regs); i++) {
+			addr = ENETC_PORT_BASE + enetc_port_mm_regs[i];
+			*buf++ = addr;
+			*buf++ = enetc_rd(hw, addr);
+		}
 	}
 }
 
@@ -212,19 +121,28 @@ static const struct {
 	{ ENETC_SITFRM, "SI tx frames" },
 	{ ENETC_SITUCA, "SI tx u-cast frames" },
 	{ ENETC_SITMCA, "SI tx m-cast frames" },
+	{ ENETC_RBDCR(0), "Rx ring  0 discarded frames" },
+	{ ENETC_RBDCR(1), "Rx ring  1 discarded frames" },
+	{ ENETC_RBDCR(2), "Rx ring  2 discarded frames" },
+	{ ENETC_RBDCR(3), "Rx ring  3 discarded frames" },
+	{ ENETC_RBDCR(4), "Rx ring  4 discarded frames" },
+	{ ENETC_RBDCR(5), "Rx ring  5 discarded frames" },
+	{ ENETC_RBDCR(6), "Rx ring  6 discarded frames" },
+	{ ENETC_RBDCR(7), "Rx ring  7 discarded frames" },
+	{ ENETC_RBDCR(8), "Rx ring  8 discarded frames" },
+	{ ENETC_RBDCR(9), "Rx ring  9 discarded frames" },
+	{ ENETC_RBDCR(10), "Rx ring 10 discarded frames" },
+	{ ENETC_RBDCR(11), "Rx ring 11 discarded frames" },
+	{ ENETC_RBDCR(12), "Rx ring 12 discarded frames" },
+	{ ENETC_RBDCR(13), "Rx ring 13 discarded frames" },
+	{ ENETC_RBDCR(14), "Rx ring 14 discarded frames" },
+	{ ENETC_RBDCR(15), "Rx ring 15 discarded frames" },
 };
 
 static const struct {
 	int reg;
 	char name[ETH_GSTRING_LEN];
-} enetc4_si_extend_counters[] =  {
-	{ ENETC4_SITDFCR, "SI tx discarded frames" },
-};
-
-static const struct {
-	int reg;
-	char name[ETH_GSTRING_LEN];
-} enetc_mac_port_counters[] = {
+} enetc_port_counters[] = {
 	{ ENETC_PM_REOCT(0),	"MAC rx ethernet octets" },
 	{ ENETC_PM_RALN(0),	"MAC rx alignment errors" },
 	{ ENETC_PM_RXPF(0),	"MAC rx valid pause frames" },
@@ -276,12 +194,6 @@ static const struct {
 	{ ENETC_PM_TSCOL(0),	"MAC tx single collisions" },
 	{ ENETC_PM_TLCOL(0),	"MAC tx late collisions" },
 	{ ENETC_PM_TECOL(0),	"MAC tx excessive collisions" },
-};
-
-static const struct {
-	int reg;
-	char name[ETH_GSTRING_LEN];
-} enetc_port_counters[] = {
 	{ ENETC_UFDMF,		"SI MAC nomatch u-cast discards" },
 	{ ENETC_MFDMF,		"SI MAC nomatch m-cast discards" },
 	{ ENETC_PBFDSIR,	"SI MAC nomatch b-cast discards" },
@@ -295,82 +207,7 @@ static const struct {
 	{ ENETC_PICDR(3),	"ICM DR3 discarded frames" },
 };
 
-static const struct {
-	int reg;
-	char name[ETH_GSTRING_LEN];
-} enetc4_port_counters[] = {
-	{ ENETC4_PICDRDCR(0),	"ICM DR0 discarded frames" },
-	{ ENETC4_PICDRDCR(1),	"ICM DR1 discarded frames" },
-	{ ENETC4_PICDRDCR(2),	"ICM DR2 discarded frames" },
-	{ ENETC4_PICDRDCR(3),	"ICM DR3 discarded frames" },
-	{ ENETC4_PUFDMFR,	"MAC filter discarded unicast" },
-	{ ENETC4_PMFDMFR,	"MAC filter discarded multicast" },
-	{ ENETC4_PBFDSIR,	"MAC filter discarded broadcast" },
-	{ ENETC4_PFDMSAPR,	"MAC SA pruning discarded frames" },
-	{ ENETC4_PUFDVFR,	"VLAN filter discarded unicast" },
-	{ ENETC4_PMFDVFR,	"VLAN filter discarded multicast" },
-	{ ENETC4_PBFDVFR,	"VLAN filter discarded broadcast" },
-	{ ENETC4_PRXDCR,	"MAC rx discarded frames" },
-};
-
-static const struct {
-	int reg;
-	char name[ETH_GSTRING_LEN];
-} enetc4_mac_port_counters[] = {
-	{ ENETC4_PM_REOCT(0),	"MAC rx ethernet octets" },
-	{ ENETC4_PM_ROCT(0),	"MAC rx octets" },
-	{ ENETC4_PM_RXPF(0),	"MAC rx valid pause frames" },
-	{ ENETC4_PM_RFRM(0),	"MAC rx valid frames" },
-	{ ENETC4_PM_RFCS(0),	"MAC rx fcs errors" },
-	{ ENETC4_PM_RVLAN(0),	"MAC rx VLAN frames" },
-	{ ENETC4_PM_RERR(0),	"MAC rx frame errors" },
-	{ ENETC4_PM_RUCA(0),	"MAC rx unicast frames" },
-	{ ENETC4_PM_RMCA(0),	"MAC rx multicast frames" },
-	{ ENETC4_PM_RBCA(0),	"MAC rx broadcast frames" },
-	{ ENETC4_PM_RDRP(0),	"MAC rx dropped packets" },
-	{ ENETC4_PM_RPKT(0),	"MAC rx packets" },
-	{ ENETC4_PM_RUND(0),	"MAC rx undersized packets" },
-	{ ENETC4_PM_R64(0),	"MAC rx 64 byte packets" },
-	{ ENETC4_PM_R127(0),	"MAC rx 65-127 byte packets" },
-	{ ENETC4_PM_R255(0),	"MAC rx 128-255 byte packets" },
-	{ ENETC4_PM_R511(0),	"MAC rx 256-511 byte packets" },
-	{ ENETC4_PM_R1023(0),	"MAC rx 512-1023 byte packets" },
-	{ ENETC4_PM_R1522(0),	"MAC rx 1024-1522 byte packets" },
-	{ ENETC4_PM_R1523X(0),	"MAC rx 1523 to max-octet packets" },
-	{ ENETC4_PM_ROVR(0),	"MAC rx oversized packets" },
-	{ ENETC4_PM_RJBR(0),	"MAC rx jabber packets" },
-	{ ENETC4_PM_RFRG(0),	"MAC rx fragment packets" },
-	{ ENETC4_PM_RCNP(0),	"MAC rx control packets" },
-	{ ENETC4_PM_RDRNTP(0),	"MAC rx fifo drop" },
-	{ ENETC4_PM_TEOCT(0),	"MAC tx ethernet octets" },
-	{ ENETC4_PM_TOCT(0),	"MAC tx octets" },
-	{ ENETC4_PM_TXPF(0),	"MAC tx valid pause frames" },
-	{ ENETC4_PM_TFRM(0),	"MAC tx frames" },
-	{ ENETC4_PM_TFCS(0),	"MAC tx fcs errors" },
-	{ ENETC4_PM_TVLAN(0),	"MAC tx VLAN frames" },
-	{ ENETC4_PM_TERR(0),	"MAC tx frame errors" },
-	{ ENETC4_PM_TUCA(0),	"MAC tx unicast frames" },
-	{ ENETC4_PM_TMCA(0),	"MAC tx multicast frames" },
-	{ ENETC4_PM_TBCA(0),	"MAC tx broadcast frames" },
-	{ ENETC4_PM_TPKT(0),	"MAC tx packets" },
-	{ ENETC4_PM_TUND(0),	"MAC tx undersized packets" },
-	{ ENETC4_PM_T64(0),	"MAC tx 64 byte packets" },
-	{ ENETC4_PM_T127(0),	"MAC tx 65-127 byte packets" },
-	{ ENETC4_PM_T255(0),	"MAC tx 128-255 byte packets" },
-	{ ENETC4_PM_T511(0),	"MAC tx 256-511 byte packets" },
-	{ ENETC4_PM_T1023(0),	"MAC tx 512-1023 byte packets" },
-	{ ENETC4_PM_T1522(0),	"MAC tx 1024-1522 byte packets" },
-	{ ENETC4_PM_T1523X(0),	"MAC tx 1523 to max-octet packets" },
-	{ ENETC4_PM_TCNP(0),	"MAC tx control packets" },
-	{ ENETC4_PM_TDFR(0),	"MAC tx deferred packets" },
-	{ ENETC4_PM_TMCOL(0),	"MAC tx multiple collisions" },
-	{ ENETC4_PM_TSCOL(0),	"MAC tx single collisions" },
-	{ ENETC4_PM_TLCOL(0),	"MAC tx late collisions" },
-	{ ENETC4_PM_TECOL(0),	"MAC tx excessive collisions" },
-};
-
 static const char rx_ring_stats[][ETH_GSTRING_LEN] = {
-	"Rx ring %2d discarded frames",
 	"Rx ring %2d frames",
 	"Rx ring %2d alloc errors",
 	"Rx ring %2d XDP drops",
@@ -387,166 +224,74 @@ static const char tx_ring_stats[][ETH_GSTRING_LEN] = {
 	"Tx window drop %2d frames",
 };
 
-static int enetc_get_si_sset_count(struct enetc_ndev_priv *priv)
+static int enetc_get_sset_count(struct net_device *ndev, int sset)
 {
+	struct enetc_ndev_priv *priv = netdev_priv(ndev);
 	int len;
+
+	if (sset != ETH_SS_STATS)
+		return -EOPNOTSUPP;
 
 	len = ARRAY_SIZE(enetc_si_counters) +
 	      ARRAY_SIZE(tx_ring_stats) * priv->num_tx_rings +
 	      ARRAY_SIZE(rx_ring_stats) * priv->num_rx_rings;
 
-	if (!is_enetc_rev1(priv->si))
-		len += ARRAY_SIZE(enetc4_si_extend_counters);
-
-	return len;
-}
-
-static int enetc_get_sset_count(struct net_device *ndev, int sset)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct enetc_si *si = priv->si;
-	int len;
-
-	if (sset != ETH_SS_STATS)
-		return -EOPNOTSUPP;
-
-	len = enetc_get_si_sset_count(priv);
-
 	if (!enetc_si_is_pf(priv->si))
 		return len;
 
-	if (is_enetc_rev1(si)) {
-		len += ARRAY_SIZE(enetc_port_counters);
-		len += ARRAY_SIZE(enetc_mac_port_counters);
-	} else {
-		len += ARRAY_SIZE(enetc4_port_counters);
-		len += ARRAY_SIZE(enetc4_mac_port_counters);
-	}
+	len += ARRAY_SIZE(enetc_port_counters);
 
 	return len;
-}
-
-static int enetc_ppm_get_sset_count(struct net_device *ndev, int sset)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	int len;
-
-	if (sset != ETH_SS_STATS)
-		return -EOPNOTSUPP;
-
-	len = enetc_get_si_sset_count(priv);
-	len += ARRAY_SIZE(enetc4_port_counters);
-
-	return len;
-}
-
-static u8 *enetc_get_si_strings(struct enetc_ndev_priv *priv, u8 *data)
-{
-	int i, j;
-
-	for (i = 0; i < ARRAY_SIZE(enetc_si_counters); i++) {
-		strscpy(data, enetc_si_counters[i].name, ETH_GSTRING_LEN);
-		data += ETH_GSTRING_LEN;
-	}
-
-	if (!is_enetc_rev1(priv->si))
-		for (i = 0; i < ARRAY_SIZE(enetc4_si_extend_counters); i++) {
-			strscpy(data, enetc4_si_extend_counters[i].name,
-				ETH_GSTRING_LEN);
-			data += ETH_GSTRING_LEN;
-		}
-
-	for (i = 0; i < priv->num_tx_rings; i++) {
-		for (j = 0; j < ARRAY_SIZE(tx_ring_stats); j++) {
-			snprintf(data, ETH_GSTRING_LEN, tx_ring_stats[j], i);
-			data += ETH_GSTRING_LEN;
-		}
-	}
-
-	for (i = 0; i < priv->num_rx_rings; i++) {
-		for (j = 0; j < ARRAY_SIZE(rx_ring_stats); j++) {
-			snprintf(data, ETH_GSTRING_LEN, rx_ring_stats[j], i);
-			data += ETH_GSTRING_LEN;
-		}
-	}
-
-	return data;
 }
 
 static void enetc_get_strings(struct net_device *ndev, u32 stringset, u8 *data)
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct enetc_si *si = priv->si;
-	u8 *p;
-	int i;
+	u8 *p = data;
+	int i, j;
 
 	switch (stringset) {
 	case ETH_SS_STATS:
-		p = enetc_get_si_strings(priv, data);
+		for (i = 0; i < ARRAY_SIZE(enetc_si_counters); i++) {
+			strscpy(p, enetc_si_counters[i].name, ETH_GSTRING_LEN);
+			p += ETH_GSTRING_LEN;
+		}
+		for (i = 0; i < priv->num_tx_rings; i++) {
+			for (j = 0; j < ARRAY_SIZE(tx_ring_stats); j++) {
+				snprintf(p, ETH_GSTRING_LEN, tx_ring_stats[j],
+					 i);
+				p += ETH_GSTRING_LEN;
+			}
+		}
+		for (i = 0; i < priv->num_rx_rings; i++) {
+			for (j = 0; j < ARRAY_SIZE(rx_ring_stats); j++) {
+				snprintf(p, ETH_GSTRING_LEN, rx_ring_stats[j],
+					 i);
+				p += ETH_GSTRING_LEN;
+			}
+		}
 
-		if (!enetc_si_is_pf(si))
+		if (!enetc_si_is_pf(priv->si))
 			break;
 
-		if (is_enetc_rev1(si)) {
-			for (i = 0; i < ARRAY_SIZE(enetc_port_counters); i++) {
-				strscpy(p, enetc_port_counters[i].name,
-					ETH_GSTRING_LEN);
-				p += ETH_GSTRING_LEN;
-			}
-
-			for (i = 0; i < ARRAY_SIZE(enetc_mac_port_counters); i++) {
-				strscpy(p, enetc_mac_port_counters[i].name,
-					ETH_GSTRING_LEN);
-				p += ETH_GSTRING_LEN;
-			}
-		} else {
-			for (i = 0; i < ARRAY_SIZE(enetc4_port_counters); i++) {
-				strscpy(p, enetc4_port_counters[i].name,
-					ETH_GSTRING_LEN);
-				p += ETH_GSTRING_LEN;
-			}
-
-			for (i = 0; i < ARRAY_SIZE(enetc4_mac_port_counters); i++) {
-				strscpy(p, enetc4_mac_port_counters[i].name,
-					ETH_GSTRING_LEN);
-				p += ETH_GSTRING_LEN;
-			}
+		for (i = 0; i < ARRAY_SIZE(enetc_port_counters); i++) {
+			strscpy(p, enetc_port_counters[i].name,
+				ETH_GSTRING_LEN);
+			p += ETH_GSTRING_LEN;
 		}
 		break;
 	}
 }
 
-static void enetc_ppm_get_strings(struct net_device *ndev, u32 stringset, u8 *data)
+static void enetc_get_ethtool_stats(struct net_device *ndev,
+				    struct ethtool_stats *stats, u64 *data)
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	int i;
-	u8 *p;
-
-	switch (stringset) {
-	case ETH_SS_STATS:
-		p = enetc_get_si_strings(priv, data);
-
-		for (i = 0; i < ARRAY_SIZE(enetc4_port_counters); i++) {
-			strscpy(p, enetc4_port_counters[i].name,
-				ETH_GSTRING_LEN);
-			p += ETH_GSTRING_LEN;
-		}
-		break;
-	};
-}
-
-static int enetc_get_si_ethtool_stats(struct enetc_ndev_priv *priv, u64 *data)
-{
 	struct enetc_hw *hw = &priv->si->hw;
 	int i, o = 0;
 
 	for (i = 0; i < ARRAY_SIZE(enetc_si_counters); i++)
 		data[o++] = enetc_rd64(hw, enetc_si_counters[i].reg);
-
-	if (!is_enetc_rev1(priv->si)) {
-		for (i = 0; i < ARRAY_SIZE(enetc4_si_extend_counters); i++)
-			data[o++] = enetc_rd(hw, enetc4_si_extend_counters[i].reg);
-	}
 
 	for (i = 0; i < priv->num_tx_rings; i++) {
 		data[o++] = priv->tx_ring[i]->stats.packets;
@@ -556,7 +301,6 @@ static int enetc_get_si_ethtool_stats(struct enetc_ndev_priv *priv, u64 *data)
 	}
 
 	for (i = 0; i < priv->num_rx_rings; i++) {
-		data[o++] = enetc_rd(hw, ENETC_RBDCR(i));
 		data[o++] = priv->rx_ring[i]->stats.packets;
 		data[o++] = priv->rx_ring[i]->stats.rx_alloc_errs;
 		data[o++] = priv->rx_ring[i]->stats.xdp_drops;
@@ -566,81 +310,34 @@ static int enetc_get_si_ethtool_stats(struct enetc_ndev_priv *priv, u64 *data)
 		data[o++] = priv->rx_ring[i]->stats.xdp_redirect_failures;
 	}
 
-	return o;
-}
-
-static void enetc_get_ethtool_stats(struct net_device *ndev,
-				    struct ethtool_stats *stats, u64 *data)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct enetc_si *si = priv->si;
-	struct enetc_hw *hw = &si->hw;
-	int i, o;
-
-	o = enetc_get_si_ethtool_stats(priv, data);
-
-	if (!enetc_si_is_pf(si))
+	if (!enetc_si_is_pf(priv->si))
 		return;
 
-	if (is_enetc_rev1(si)) {
-		for (i = 0; i < ARRAY_SIZE(enetc_port_counters); i++)
-			data[o++] = enetc_port_rd(hw, enetc_port_counters[i].reg);
-
-		for (i = 0; i < ARRAY_SIZE(enetc_mac_port_counters); i++)
-			data[o++] = enetc_port_rd64(hw, enetc_mac_port_counters[i].reg);
-	} else {
-		for (i = 0; i < ARRAY_SIZE(enetc4_port_counters); i++)
-			data[o++] = enetc_port_rd(hw, enetc4_port_counters[i].reg);
-
-		for (i = 0; i < ARRAY_SIZE(enetc4_mac_port_counters); i++)
-			data[o++] = enetc_port_rd64(hw, enetc4_mac_port_counters[i].reg);
-	}
+	for (i = 0; i < ARRAY_SIZE(enetc_port_counters); i++)
+		data[o++] = enetc_port_rd(hw, enetc_port_counters[i].reg);
 }
 
-static void enetc_ppm_get_ethtool_stats(struct net_device *ndev,
-					struct ethtool_stats *stats,
-					u64 *data)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct enetc_hw *hw = &priv->si->hw;
-	int i, o;
-
-	o = enetc_get_si_ethtool_stats(priv, data);
-
-	for (i = 0; i < ARRAY_SIZE(enetc4_port_counters); i++)
-		data[o++] = enetc_port_rd(hw, enetc4_port_counters[i].reg);
-}
-
-static void enetc_pause_stats(struct enetc_si *si, int mac,
+static void enetc_pause_stats(struct enetc_hw *hw, int mac,
 			      struct ethtool_pause_stats *pause_stats)
 {
-	struct enetc_hw *hw = &si->hw;
-
-	if ((si->hw_features & ENETC_SI_F_PPM))
-		return;
-
-	if (is_enetc_rev1(si)) {
-		pause_stats->tx_pause_frames = enetc_port_rd64(hw, ENETC_PM_TXPF(mac));
-		pause_stats->rx_pause_frames = enetc_port_rd64(hw, ENETC_PM_RXPF(mac));
-	} else {
-		pause_stats->tx_pause_frames = enetc_port_rd64(hw, ENETC4_PM_TXPF(mac));
-		pause_stats->rx_pause_frames = enetc_port_rd64(hw, ENETC4_PM_RXPF(mac));
-	}
+	pause_stats->tx_pause_frames = enetc_port_rd(hw, ENETC_PM_TXPF(mac));
+	pause_stats->rx_pause_frames = enetc_port_rd(hw, ENETC_PM_RXPF(mac));
 }
 
 static void enetc_get_pause_stats(struct net_device *ndev,
 				  struct ethtool_pause_stats *pause_stats)
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
+	struct enetc_hw *hw = &priv->si->hw;
 	struct enetc_si *si = priv->si;
 
 	switch (pause_stats->src) {
 	case ETHTOOL_MAC_STATS_SRC_EMAC:
-		enetc_pause_stats(si, 0, pause_stats);
+		enetc_pause_stats(hw, 0, pause_stats);
 		break;
 	case ETHTOOL_MAC_STATS_SRC_PMAC:
 		if (si->hw_features & ENETC_SI_F_QBU)
-			enetc_pause_stats(si, 1, pause_stats);
+			enetc_pause_stats(hw, 1, pause_stats);
 		break;
 	case ETHTOOL_MAC_STATS_SRC_AGGREGATE:
 		ethtool_aggregate_pause_stats(ndev, pause_stats);
@@ -648,63 +345,34 @@ static void enetc_get_pause_stats(struct net_device *ndev,
 	}
 }
 
-static void enetc_mac_stats(struct enetc_si *si, int mac,
+static void enetc_mac_stats(struct enetc_hw *hw, int mac,
 			    struct ethtool_eth_mac_stats *s)
 {
-	struct enetc_hw *hw = &si->hw;
-
-	if (is_enetc_rev1(si)) {
-		s->FramesTransmittedOK = enetc_port_rd64(hw, ENETC_PM_TFRM(mac));
-		s->SingleCollisionFrames = enetc_port_rd64(hw, ENETC_PM_TSCOL(mac));
-		s->MultipleCollisionFrames = enetc_port_rd64(hw, ENETC_PM_TMCOL(mac));
-		s->FramesReceivedOK = enetc_port_rd64(hw, ENETC_PM_RFRM(mac));
-		s->FrameCheckSequenceErrors = enetc_port_rd64(hw, ENETC_PM_RFCS(mac));
-		s->AlignmentErrors = enetc_port_rd64(hw, ENETC_PM_RALN(mac));
-		s->OctetsTransmittedOK = enetc_port_rd64(hw, ENETC_PM_TEOCT(mac));
-		s->FramesWithDeferredXmissions = enetc_port_rd64(hw, ENETC_PM_TDFR(mac));
-		s->LateCollisions = enetc_port_rd64(hw, ENETC_PM_TLCOL(mac));
-		s->FramesAbortedDueToXSColls = enetc_port_rd64(hw, ENETC_PM_TECOL(mac));
-		s->FramesLostDueToIntMACXmitError = enetc_port_rd64(hw, ENETC_PM_TERR(mac));
-		s->CarrierSenseErrors = enetc_port_rd64(hw, ENETC_PM_TCRSE(mac));
-		s->OctetsReceivedOK = enetc_port_rd64(hw, ENETC_PM_REOCT(mac));
-		s->FramesLostDueToIntMACRcvError = enetc_port_rd64(hw, ENETC_PM_RDRNTP(mac));
-		s->MulticastFramesXmittedOK = enetc_port_rd64(hw, ENETC_PM_TMCA(mac));
-		s->BroadcastFramesXmittedOK = enetc_port_rd64(hw, ENETC_PM_TBCA(mac));
-		s->MulticastFramesReceivedOK = enetc_port_rd64(hw, ENETC_PM_RMCA(mac));
-		s->BroadcastFramesReceivedOK = enetc_port_rd64(hw, ENETC_PM_RBCA(mac));
-	} else {
-		s->FramesTransmittedOK = enetc_port_rd64(hw, ENETC4_PM_TFRM(mac));
-		s->SingleCollisionFrames = enetc_port_rd64(hw, ENETC4_PM_TSCOL(mac));
-		s->MultipleCollisionFrames = enetc_port_rd64(hw, ENETC4_PM_TMCOL(mac));
-		s->FramesReceivedOK = enetc_port_rd64(hw, ENETC4_PM_RFRM(mac));
-		s->FrameCheckSequenceErrors = enetc_port_rd64(hw, ENETC4_PM_RFCS(mac));
-		s->AlignmentErrors = enetc_port_rd64(hw, ENETC4_PM_RALN(mac));
-		s->OctetsTransmittedOK = enetc_port_rd64(hw, ENETC4_PM_TEOCT(mac));
-		s->FramesWithDeferredXmissions = enetc_port_rd64(hw, ENETC4_PM_TDFR(mac));
-		s->LateCollisions = enetc_port_rd64(hw, ENETC4_PM_TLCOL(mac));
-		s->FramesAbortedDueToXSColls = enetc_port_rd64(hw, ENETC4_PM_TECOL(mac));
-		s->FramesLostDueToIntMACXmitError = enetc_port_rd64(hw, ENETC4_PM_TERR(mac));
-		s->OctetsReceivedOK = enetc_port_rd64(hw, ENETC4_PM_REOCT(mac));
-		s->FramesLostDueToIntMACRcvError = enetc_port_rd64(hw, ENETC4_PM_RDRNTP(mac));
-		s->MulticastFramesXmittedOK = enetc_port_rd64(hw, ENETC4_PM_TMCA(mac));
-		s->BroadcastFramesXmittedOK = enetc_port_rd64(hw, ENETC4_PM_TBCA(mac));
-		s->MulticastFramesReceivedOK = enetc_port_rd64(hw, ENETC4_PM_RMCA(mac));
-		s->BroadcastFramesReceivedOK = enetc_port_rd64(hw, ENETC4_PM_RBCA(mac));
-	}
+	s->FramesTransmittedOK = enetc_port_rd(hw, ENETC_PM_TFRM(mac));
+	s->SingleCollisionFrames = enetc_port_rd(hw, ENETC_PM_TSCOL(mac));
+	s->MultipleCollisionFrames = enetc_port_rd(hw, ENETC_PM_TMCOL(mac));
+	s->FramesReceivedOK = enetc_port_rd(hw, ENETC_PM_RFRM(mac));
+	s->FrameCheckSequenceErrors = enetc_port_rd(hw, ENETC_PM_RFCS(mac));
+	s->AlignmentErrors = enetc_port_rd(hw, ENETC_PM_RALN(mac));
+	s->OctetsTransmittedOK = enetc_port_rd(hw, ENETC_PM_TEOCT(mac));
+	s->FramesWithDeferredXmissions = enetc_port_rd(hw, ENETC_PM_TDFR(mac));
+	s->LateCollisions = enetc_port_rd(hw, ENETC_PM_TLCOL(mac));
+	s->FramesAbortedDueToXSColls = enetc_port_rd(hw, ENETC_PM_TECOL(mac));
+	s->FramesLostDueToIntMACXmitError = enetc_port_rd(hw, ENETC_PM_TERR(mac));
+	s->CarrierSenseErrors = enetc_port_rd(hw, ENETC_PM_TCRSE(mac));
+	s->OctetsReceivedOK = enetc_port_rd(hw, ENETC_PM_REOCT(mac));
+	s->FramesLostDueToIntMACRcvError = enetc_port_rd(hw, ENETC_PM_RDRNTP(mac));
+	s->MulticastFramesXmittedOK = enetc_port_rd(hw, ENETC_PM_TMCA(mac));
+	s->BroadcastFramesXmittedOK = enetc_port_rd(hw, ENETC_PM_TBCA(mac));
+	s->MulticastFramesReceivedOK = enetc_port_rd(hw, ENETC_PM_RMCA(mac));
+	s->BroadcastFramesReceivedOK = enetc_port_rd(hw, ENETC_PM_RBCA(mac));
 }
 
-static void enetc_ctrl_stats(struct enetc_si *si, int mac,
+static void enetc_ctrl_stats(struct enetc_hw *hw, int mac,
 			     struct ethtool_eth_ctrl_stats *s)
 {
-	struct enetc_hw *hw = &si->hw;
-
-	if (is_enetc_rev1(si)) {
-		s->MACControlFramesTransmitted = enetc_port_rd64(hw, ENETC_PM_TCNP(mac));
-		s->MACControlFramesReceived = enetc_port_rd64(hw, ENETC_PM_RCNP(mac));
-	} else {
-		s->MACControlFramesTransmitted = enetc_port_rd64(hw, ENETC4_PM_TCNP(mac));
-		s->MACControlFramesReceived = enetc_port_rd64(hw, ENETC4_PM_RCNP(mac));
-	}
+	s->MACControlFramesTransmitted = enetc_port_rd(hw, ENETC_PM_TCNP(mac));
+	s->MACControlFramesReceived = enetc_port_rd(hw, ENETC_PM_RCNP(mac));
 }
 
 static const struct ethtool_rmon_hist_range enetc_rmon_ranges[] = {
@@ -718,111 +386,45 @@ static const struct ethtool_rmon_hist_range enetc_rmon_ranges[] = {
 	{},
 };
 
-static void enetc_rmon_stats(struct enetc_si *si, int mac,
+static void enetc_rmon_stats(struct enetc_hw *hw, int mac,
 			     struct ethtool_rmon_stats *s)
 {
-	struct enetc_hw *hw = &si->hw;
+	s->undersize_pkts = enetc_port_rd(hw, ENETC_PM_RUND(mac));
+	s->oversize_pkts = enetc_port_rd(hw, ENETC_PM_ROVR(mac));
+	s->fragments = enetc_port_rd(hw, ENETC_PM_RFRG(mac));
+	s->jabbers = enetc_port_rd(hw, ENETC_PM_RJBR(mac));
 
-	if (is_enetc_rev1(si)) {
-		s->undersize_pkts = enetc_port_rd64(hw, ENETC_PM_RUND(mac));
-		s->oversize_pkts = enetc_port_rd64(hw, ENETC_PM_ROVR(mac));
-		s->fragments = enetc_port_rd64(hw, ENETC_PM_RFRG(mac));
-		s->jabbers = enetc_port_rd64(hw, ENETC_PM_RJBR(mac));
+	s->hist[0] = enetc_port_rd(hw, ENETC_PM_R64(mac));
+	s->hist[1] = enetc_port_rd(hw, ENETC_PM_R127(mac));
+	s->hist[2] = enetc_port_rd(hw, ENETC_PM_R255(mac));
+	s->hist[3] = enetc_port_rd(hw, ENETC_PM_R511(mac));
+	s->hist[4] = enetc_port_rd(hw, ENETC_PM_R1023(mac));
+	s->hist[5] = enetc_port_rd(hw, ENETC_PM_R1522(mac));
+	s->hist[6] = enetc_port_rd(hw, ENETC_PM_R1523X(mac));
 
-		s->hist[0] = enetc_port_rd64(hw, ENETC_PM_R64(mac));
-		s->hist[1] = enetc_port_rd64(hw, ENETC_PM_R127(mac));
-		s->hist[2] = enetc_port_rd64(hw, ENETC_PM_R255(mac));
-		s->hist[3] = enetc_port_rd64(hw, ENETC_PM_R511(mac));
-		s->hist[4] = enetc_port_rd64(hw, ENETC_PM_R1023(mac));
-		s->hist[5] = enetc_port_rd64(hw, ENETC_PM_R1522(mac));
-		s->hist[6] = enetc_port_rd64(hw, ENETC_PM_R1523X(mac));
-
-		s->hist_tx[0] = enetc_port_rd64(hw, ENETC_PM_T64(mac));
-		s->hist_tx[1] = enetc_port_rd64(hw, ENETC_PM_T127(mac));
-		s->hist_tx[2] = enetc_port_rd64(hw, ENETC_PM_T255(mac));
-		s->hist_tx[3] = enetc_port_rd64(hw, ENETC_PM_T511(mac));
-		s->hist_tx[4] = enetc_port_rd64(hw, ENETC_PM_T1023(mac));
-		s->hist_tx[5] = enetc_port_rd64(hw, ENETC_PM_T1522(mac));
-		s->hist_tx[6] = enetc_port_rd64(hw, ENETC_PM_T1523X(mac));
-	} else {
-		s->undersize_pkts = enetc_port_rd64(hw, ENETC4_PM_RUND(mac));
-		s->oversize_pkts = enetc_port_rd64(hw, ENETC4_PM_ROVR(mac));
-		s->fragments = enetc_port_rd64(hw, ENETC4_PM_RFRG(mac));
-		s->jabbers = enetc_port_rd64(hw, ENETC4_PM_RJBR(mac));
-
-		s->hist[0] = enetc_port_rd64(hw, ENETC4_PM_R64(mac));
-		s->hist[1] = enetc_port_rd64(hw, ENETC4_PM_R127(mac));
-		s->hist[2] = enetc_port_rd64(hw, ENETC4_PM_R255(mac));
-		s->hist[3] = enetc_port_rd64(hw, ENETC4_PM_R511(mac));
-		s->hist[4] = enetc_port_rd64(hw, ENETC4_PM_R1023(mac));
-		s->hist[5] = enetc_port_rd64(hw, ENETC4_PM_R1522(mac));
-		s->hist[6] = enetc_port_rd64(hw, ENETC4_PM_R1523X(mac));
-
-		s->hist_tx[0] = enetc_port_rd64(hw, ENETC4_PM_T64(mac));
-		s->hist_tx[1] = enetc_port_rd64(hw, ENETC4_PM_T127(mac));
-		s->hist_tx[2] = enetc_port_rd64(hw, ENETC4_PM_T255(mac));
-		s->hist_tx[3] = enetc_port_rd64(hw, ENETC4_PM_T511(mac));
-		s->hist_tx[4] = enetc_port_rd64(hw, ENETC4_PM_T1023(mac));
-		s->hist_tx[5] = enetc_port_rd64(hw, ENETC4_PM_T1522(mac));
-		s->hist_tx[6] = enetc_port_rd64(hw, ENETC4_PM_T1523X(mac));
-	}
+	s->hist_tx[0] = enetc_port_rd(hw, ENETC_PM_T64(mac));
+	s->hist_tx[1] = enetc_port_rd(hw, ENETC_PM_T127(mac));
+	s->hist_tx[2] = enetc_port_rd(hw, ENETC_PM_T255(mac));
+	s->hist_tx[3] = enetc_port_rd(hw, ENETC_PM_T511(mac));
+	s->hist_tx[4] = enetc_port_rd(hw, ENETC_PM_T1023(mac));
+	s->hist_tx[5] = enetc_port_rd(hw, ENETC_PM_T1522(mac));
+	s->hist_tx[6] = enetc_port_rd(hw, ENETC_PM_T1523X(mac));
 }
 
 static void enetc_get_eth_mac_stats(struct net_device *ndev,
 				    struct ethtool_eth_mac_stats *mac_stats)
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
+	struct enetc_hw *hw = &priv->si->hw;
 	struct enetc_si *si = priv->si;
 
 	switch (mac_stats->src) {
 	case ETHTOOL_MAC_STATS_SRC_EMAC:
-		enetc_mac_stats(si, 0, mac_stats);
+		enetc_mac_stats(hw, 0, mac_stats);
 		break;
 	case ETHTOOL_MAC_STATS_SRC_PMAC:
 		if (si->hw_features & ENETC_SI_F_QBU)
-			enetc_mac_stats(si, 1, mac_stats);
-		break;
-	case ETHTOOL_MAC_STATS_SRC_AGGREGATE:
-		ethtool_aggregate_mac_stats(ndev, mac_stats);
-		break;
-	}
-}
-
-static void enetc_ppm_mac_stats(struct enetc_si *si,
-				struct ethtool_eth_mac_stats *s)
-{
-	struct enetc_hw *hw = &si->hw;
-	u64 rufcr, rmfcr, rbfcr;
-	u64 tufcr, tmfcr, tbfcr;
-
-	rufcr = enetc_port_rd64(hw, ENETC4_PPMRUFCR);
-	rmfcr = enetc_port_rd64(hw, ENETC4_PPMRMFCR);
-	rbfcr = enetc_port_rd64(hw, ENETC4_PPMRBFCR);
-
-	tufcr = enetc_port_rd64(hw, ENETC4_PPMTUFCR);
-	tmfcr = enetc_port_rd64(hw, ENETC4_PPMTMFCR);
-	tbfcr = enetc_port_rd64(hw, ENETC4_PPMTBFCR);
-
-	s->FramesTransmittedOK = tufcr + tmfcr + tbfcr;
-	s->FramesReceivedOK = rufcr + rmfcr + rbfcr;
-	s->OctetsTransmittedOK = enetc_port_rd64(hw, ENETC4_PPMTOCR);
-	s->OctetsReceivedOK = enetc_port_rd64(hw, ENETC4_PPMROCR);
-	s->MulticastFramesXmittedOK = tmfcr;
-	s->BroadcastFramesXmittedOK = tbfcr;
-	s->MulticastFramesReceivedOK = rmfcr;
-	s->BroadcastFramesReceivedOK = rbfcr;
-}
-
-static void enetc_ppm_get_eth_mac_stats(struct net_device *ndev,
-					struct ethtool_eth_mac_stats *mac_stats)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-
-	switch (mac_stats->src) {
-	case ETHTOOL_MAC_STATS_SRC_EMAC:
-		enetc_ppm_mac_stats(priv->si, mac_stats);
-		break;
-	case ETHTOOL_MAC_STATS_SRC_PMAC:
+			enetc_mac_stats(hw, 1, mac_stats);
 		break;
 	case ETHTOOL_MAC_STATS_SRC_AGGREGATE:
 		ethtool_aggregate_mac_stats(ndev, mac_stats);
@@ -834,15 +436,16 @@ static void enetc_get_eth_ctrl_stats(struct net_device *ndev,
 				     struct ethtool_eth_ctrl_stats *ctrl_stats)
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
+	struct enetc_hw *hw = &priv->si->hw;
 	struct enetc_si *si = priv->si;
 
 	switch (ctrl_stats->src) {
 	case ETHTOOL_MAC_STATS_SRC_EMAC:
-		enetc_ctrl_stats(si, 0, ctrl_stats);
+		enetc_ctrl_stats(hw, 0, ctrl_stats);
 		break;
 	case ETHTOOL_MAC_STATS_SRC_PMAC:
 		if (si->hw_features & ENETC_SI_F_QBU)
-			enetc_ctrl_stats(si, 1, ctrl_stats);
+			enetc_ctrl_stats(hw, 1, ctrl_stats);
 		break;
 	case ETHTOOL_MAC_STATS_SRC_AGGREGATE:
 		ethtool_aggregate_ctrl_stats(ndev, ctrl_stats);
@@ -855,17 +458,18 @@ static void enetc_get_rmon_stats(struct net_device *ndev,
 				 const struct ethtool_rmon_hist_range **ranges)
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
+	struct enetc_hw *hw = &priv->si->hw;
 	struct enetc_si *si = priv->si;
 
 	*ranges = enetc_rmon_ranges;
 
 	switch (rmon_stats->src) {
 	case ETHTOOL_MAC_STATS_SRC_EMAC:
-		enetc_rmon_stats(si, 0, rmon_stats);
+		enetc_rmon_stats(hw, 0, rmon_stats);
 		break;
 	case ETHTOOL_MAC_STATS_SRC_PMAC:
 		if (si->hw_features & ENETC_SI_F_QBU)
-			enetc_rmon_stats(si, 1, rmon_stats);
+			enetc_rmon_stats(hw, 1, rmon_stats);
 		break;
 	case ETHTOOL_MAC_STATS_SRC_AGGREGATE:
 		ethtool_aggregate_rmon_stats(ndev, rmon_stats);
@@ -987,13 +591,7 @@ static int enetc_get_rxnfc(struct net_device *ndev, struct ethtool_rxnfc *rxnfc,
 			   u32 *rule_locs)
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct enetc_si *si = priv->si;
-	int i, j, max_entry_num;
-
-	if (is_enetc_rev1(si))
-		max_entry_num = si->num_fs_entries;
-	else
-		max_entry_num = priv->max_ipf_entries + si->num_fs_entries;
+	int i, j;
 
 	switch (rxnfc->cmd) {
 	case ETHTOOL_GRXRINGS:
@@ -1004,15 +602,15 @@ static int enetc_get_rxnfc(struct net_device *ndev, struct ethtool_rxnfc *rxnfc,
 		return enetc_get_rsshash(rxnfc);
 	case ETHTOOL_GRXCLSRLCNT:
 		/* total number of entries */
-		rxnfc->data = max_entry_num;
+		rxnfc->data = priv->si->num_fs_entries;
 		/* number of entries in use */
 		rxnfc->rule_cnt = 0;
-		for (i = 0; i < max_entry_num; i++)
+		for (i = 0; i < priv->si->num_fs_entries; i++)
 			if (priv->cls_rules[i].used)
 				rxnfc->rule_cnt++;
 		break;
 	case ETHTOOL_GRXCLSRULE:
-		if (rxnfc->fs.location >= max_entry_num)
+		if (rxnfc->fs.location >= priv->si->num_fs_entries)
 			return -EINVAL;
 
 		/* get entry x */
@@ -1020,10 +618,10 @@ static int enetc_get_rxnfc(struct net_device *ndev, struct ethtool_rxnfc *rxnfc,
 		break;
 	case ETHTOOL_GRXCLSRLALL:
 		/* total number of entries */
-		rxnfc->data = max_entry_num;
+		rxnfc->data = priv->si->num_fs_entries;
 		/* array of indexes of used entries */
 		j = 0;
-		for (i = 0; i < max_entry_num; i++) {
+		for (i = 0; i < priv->si->num_fs_entries; i++) {
 			if (!priv->cls_rules[i].used)
 				continue;
 			if (j == rxnfc->rule_cnt)
@@ -1040,618 +638,31 @@ static int enetc_get_rxnfc(struct net_device *ndev, struct ethtool_rxnfc *rxnfc,
 	return 0;
 }
 
-static int enetc_ppm_get_rxnfc(struct net_device *ndev,
-			       struct ethtool_rxnfc *rxnfc,
-			       u32 *rule_locs)
+static int enetc_set_rxnfc(struct net_device *ndev, struct ethtool_rxnfc *rxnfc)
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-
-	switch (rxnfc->cmd) {
-	case ETHTOOL_GRXRINGS:
-		rxnfc->data = priv->num_rx_rings;
-		break;
-	case ETHTOOL_GRXFH:
-		/* get RSS hash config */
-		return enetc_get_rsshash(rxnfc);
-	default:
-		return -EOPNOTSUPP;
-	}
-
-	return 0;
-}
-
-static int enetc4_set_wol_mg_ipft_entry(struct enetc_ndev_priv *priv)
-{
-	struct ntmp_ipft_entry *entry __free(kfree);
-	struct enetc_si *si = priv->si;
-	struct ipft_keye_data *keye;
-	struct ipft_cfge_data *cfge;
-	u32 flta_tgt = BIT(0);
-	u16 frame_attr;
-	u32 cfg, val;
-	int err;
-
-	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
-	if (!entry)
-		return -ENOMEM;
-
-	keye = &entry->keye;
-	cfge = &entry->cfge;
-
-	frame_attr = IPFT_FAF_WOL_MAGIC;
-	keye->frm_attr_flags = cpu_to_le16(frame_attr);
-	keye->frm_attr_flags_mask = keye->frm_attr_flags;
-
-	cfg = FIELD_PREP(IPFT_FLTFA, IPFT_FLTFA_PERMIT);
-	cfg |= IPFT_WOLTE;
-	cfg |= FIELD_PREP(IPFT_FLTA, IPFT_FLTA_SI_BITMAP);
-	cfge->cfg = cpu_to_le32(cfg);
-	cfge->flta_tgt = cpu_to_le32(flta_tgt);
-
-	err = ntmp_ipft_add_entry(&si->ntmp.cbdrs, &priv->ipt_wol_eid, entry);
-	if (err)
-		return err;
-
-	val = enetc_port_rd(&si->hw, ENETC4_PIPFCR);
-	if (!(val & PIPFCR_EN))
-		/* Enable ingress port filter table lookup. */
-		enetc_port_wr(&si->hw, ENETC4_PIPFCR, PIPFCR_EN);
-
-	return 0;
-}
-
-static int enetc4_set_ipft_entry(struct enetc_si *si, struct ethtool_rx_flow_spec *fs,
-				 u32 *entry_id)
-{
-	struct ethtool_tcpip4_spec *l4ip4_h, *l4ip4_m;
-	struct ethtool_tcpip6_spec *l4ip6_h, *l4ip6_m;
-	struct ethtool_usrip4_spec *l3ip4_h, *l3ip4_m;
-	struct ethtool_usrip6_spec *l3ip6_h, *l3ip6_m;
-	struct ntmp_ipft_entry *entry __free(kfree);
-	struct ethtool_flow_ext *h_ext, *m_ext;
-	struct ethhdr *eth_h, *eth_m;
-	struct ipft_keye_data *keye;
-	struct ipft_cfge_data *cfge;
-	u16 frame_attr = 0;
-	u32 cfg = 0;
-
-	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
-	if (!entry)
-		return -ENOMEM;
-
-	keye = &entry->keye;
-	cfge = &entry->cfge;
-
-	if (fs->flow_type & FLOW_MAC_EXT) {
-		ether_addr_copy(keye->dmac, fs->h_ext.h_dest);
-		ether_addr_copy(keye->dmac_mask, fs->m_ext.h_dest);
-	}
-
-	if (fs->flow_type & FLOW_EXT) {
-		int i;
-		u8 *p;
-
-		if (sizeof(h_ext->data) > IPFT_MAX_PLD_LEN)
-			return -EOPNOTSUPP;
-
-		h_ext = &fs->h_ext;
-		m_ext = &fs->m_ext;
-		for (i = 0, p = (u8 *)h_ext->data; i < sizeof(h_ext->data); i++, p++)
-			keye->byte[i].data = *p;
-
-		for (i = 0, p = (u8 *)m_ext->data; i < sizeof(m_ext->data); i++, p++)
-			keye->byte[i].mask = *p;
-	}
-
-	switch (fs->flow_type & ~(FLOW_EXT | FLOW_MAC_EXT)) {
-	case TCP_V4_FLOW:
-		l4ip4_h = &fs->h_u.tcp_ip4_spec;
-		l4ip4_m = &fs->m_u.tcp_ip4_spec;
-		frame_attr |= FIELD_PREP(IPFT_FAF_L4_CODE, IPFT_FAF_TCP_HDR);
-		keye->ip_protocol = IPPROTO_TCP;
-		goto l4ip4;
-	case UDP_V4_FLOW:
-		l4ip4_h = &fs->h_u.udp_ip4_spec;
-		l4ip4_m = &fs->m_u.udp_ip4_spec;
-		frame_attr |= FIELD_PREP(IPFT_FAF_L4_CODE, IPFT_FAF_UDP_HDR);
-		keye->ip_protocol = IPPROTO_UDP;
-		goto l4ip4;
-	case SCTP_V4_FLOW:
-		l4ip4_h = &fs->h_u.sctp_ip4_spec;
-		l4ip4_m = &fs->m_u.sctp_ip4_spec;
-		frame_attr |= FIELD_PREP(IPFT_FAF_L4_CODE, IPFT_FAF_SCTP_HDR);
-		keye->ip_protocol = IPPROTO_SCTP;
-l4ip4:
-		frame_attr |= IPFT_FAF_IP_HDR;
-		keye->ip_protocol_mask = 0xff;
-		keye->ip_src[3] = l4ip4_h->ip4src;
-		keye->ip_src_mask[3] = l4ip4_m->ip4src;
-		keye->ip_dst[3] = l4ip4_h->ip4dst;
-		keye->ip_dst_mask[3] = l4ip4_m->ip4dst;
-		keye->l4_src_port = l4ip4_h->psrc;
-		keye->l4_src_port_mask = l4ip4_m->psrc;
-		keye->l4_dst_port = l4ip4_h->pdst;
-		keye->l4_dst_port_mask = l4ip4_m->pdst;
-		keye->ethertype = htons(ETH_P_IP);
-		keye->ethertype_mask = htons(0xffff);
-		break;
-	case TCP_V6_FLOW:
-		l4ip6_h = &fs->h_u.tcp_ip6_spec;
-		l4ip6_m = &fs->m_u.tcp_ip6_spec;
-		frame_attr = FIELD_PREP(IPFT_FAF_L4_CODE, IPFT_FAF_TCP_HDR);
-		keye->ip_protocol = IPPROTO_TCP;
-		goto l4ip6;
-	case UDP_V6_FLOW:
-		l4ip6_h = &fs->h_u.udp_ip6_spec;
-		l4ip6_m = &fs->m_u.udp_ip6_spec;
-		frame_attr = FIELD_PREP(IPFT_FAF_L4_CODE, IPFT_FAF_UDP_HDR);
-		keye->ip_protocol = IPPROTO_UDP;
-		goto l4ip6;
-	case SCTP_V6_FLOW:
-		l4ip6_h = &fs->h_u.sctp_ip6_spec;
-		l4ip6_m = &fs->m_u.sctp_ip6_spec;
-		frame_attr = FIELD_PREP(IPFT_FAF_L4_CODE, IPFT_FAF_SCTP_HDR);
-		keye->ip_protocol = IPPROTO_SCTP;
-
-l4ip6:
-		frame_attr |= IPFT_FAF_IP_HDR | IPFT_FAF_IP_VER6;
-		keye->ip_protocol_mask = 0xff;
-		memcpy(keye->ip_src, l4ip6_h->ip6src, sizeof(keye->ip_src));
-		memcpy(keye->ip_src_mask, l4ip6_m->ip6src, sizeof(keye->ip_src_mask));
-		memcpy(keye->ip_dst, l4ip6_h->ip6dst, sizeof(keye->ip_dst));
-		memcpy(keye->ip_dst_mask, l4ip6_m->ip6dst, sizeof(keye->ip_dst_mask));
-		keye->l4_src_port = l4ip6_h->psrc;
-		keye->l4_src_port_mask = l4ip6_m->psrc;
-		keye->l4_dst_port = l4ip6_h->pdst;
-		keye->l4_dst_port_mask = l4ip6_m->pdst;
-		keye->ethertype = htons(ETH_P_IPV6);
-		keye->ethertype_mask = htons(0xffff);
-		break;
-	case IP_USER_FLOW:
-		l3ip4_h = &fs->h_u.usr_ip4_spec;
-		l3ip4_m = &fs->m_u.usr_ip4_spec;
-		frame_attr |= IPFT_FAF_IP_HDR;
-		keye->ip_src[3] = l3ip4_h->ip4src;
-		keye->ip_src_mask[3] = l3ip4_m->ip4src;
-		keye->ip_dst[3] = l3ip4_h->ip4dst;
-		keye->ip_dst_mask[3] = l3ip4_m->ip4dst;
-		keye->ip_protocol = l3ip4_h->proto;
-		keye->ip_protocol_mask = l3ip4_m->proto;
-		keye->ethertype = htons(ETH_P_IP);
-		keye->ethertype_mask = htons(0xffff);
-		break;
-	case IPV6_USER_FLOW:
-		l3ip6_h = &fs->h_u.usr_ip6_spec;
-		l3ip6_m = &fs->m_u.usr_ip6_spec;
-		frame_attr |= IPFT_FAF_IP_HDR | IPFT_FAF_IP_VER6;
-		memcpy(keye->ip_src, l3ip6_h->ip6src, sizeof(keye->ip_src));
-		memcpy(keye->ip_src_mask, l3ip6_m->ip6src, sizeof(keye->ip_src_mask));
-		memcpy(keye->ip_dst, l3ip6_h->ip6dst, sizeof(keye->ip_dst));
-		memcpy(keye->ip_dst_mask, l3ip6_m->ip6dst, sizeof(keye->ip_dst_mask));
-		keye->ip_protocol = l3ip6_h->l4_proto;
-		keye->ip_protocol_mask = l3ip6_m->l4_proto;
-		keye->ethertype = htons(ETH_P_IPV6);
-		keye->ethertype_mask = htons(0xffff);
-		break;
-	case ETHER_FLOW:
-		eth_h = &fs->h_u.ether_spec;
-		eth_m = &fs->m_u.ether_spec;
-
-		ether_addr_copy(keye->smac, eth_h->h_source);
-		ether_addr_copy(keye->smac_mask, eth_m->h_source);
-		ether_addr_copy(keye->dmac, eth_h->h_dest);
-		ether_addr_copy(keye->dmac_mask, eth_m->h_dest);
-		keye->ethertype = eth_h->h_proto;
-		keye->ethertype_mask = eth_m->h_proto;
-		break;
-	}
-
-	keye->frm_attr_flags = cpu_to_le16(frame_attr);
-	keye->frm_attr_flags_mask = keye->frm_attr_flags;
-
-	if (fs->ring_cookie == RX_CLS_FLOW_WAKE) {
-		cfg |= FIELD_PREP(IPFT_FLTFA, IPFT_FLTFA_PERMIT);
-		cfg |= IPFT_WOLTE;
-		cfg |= FIELD_PREP(IPFT_FLTA, IPFT_FLTA_SI_BITMAP);
-		cfge->flta_tgt = cpu_to_le32(1);
-	} else if (fs->ring_cookie == RX_CLS_FLOW_DISC) {
-		cfg |= FIELD_PREP(IPFT_FLTFA, IPFT_FLTFA_DISCARD);
-	}
-
-	cfge->cfg = cpu_to_le32(cfg);
-
-	return ntmp_ipft_add_entry(&si->ntmp.cbdrs, entry_id, entry);
-}
-
-static int enetc4_set_v1_rfst_entry(struct enetc_si *si,
-				    struct ethtool_rx_flow_spec *fs,
-				    u32 entry_id)
-{
-	struct ethtool_tcpip4_spec *l4ip4_h, *l4ip4_m;
-	struct ethtool_tcpip6_spec *l4ip6_h, *l4ip6_m;
-	struct ethtool_usrip4_spec *l3ip4_h, *l3ip4_m;
-	struct ethtool_usrip6_spec *l3ip6_h, *l3ip6_m;
-	struct rfse_set_buff rfse = { };
-	u16 flag = 0;
-
-	switch (fs->flow_type & 0xff) {
-	case TCP_V4_FLOW:
-		l4ip4_h = &fs->h_u.tcp_ip4_spec;
-		l4ip4_m = &fs->m_u.tcp_ip4_spec;
-		flag |= RFST_UDP_TCP_MASK;
-		goto l4ip4;
-	case UDP_V4_FLOW:
-		l4ip4_h = &fs->h_u.udp_ip4_spec;
-		l4ip4_m = &fs->m_u.udp_ip4_spec;
-		flag |= RFST_UDP_TCP | RFST_UDP_TCP_MASK;
-		goto l4ip4;
-	case SCTP_V4_FLOW:
-		l4ip4_h = &fs->h_u.sctp_ip4_spec;
-		l4ip4_m = &fs->m_u.sctp_ip4_spec;
-l4ip4:
-		rfse.sip_h[3] = l4ip4_h->ip4src;
-		rfse.sip_m[3] = l4ip4_m->ip4src;
-		rfse.dip_h[3] = l4ip4_h->ip4dst;
-		rfse.dip_m[3] = l4ip4_m->ip4dst;
-		rfse.sport_h = l4ip4_h->psrc;
-		rfse.sport_m = l4ip4_m->psrc;
-		rfse.dport_h = l4ip4_h->pdst;
-		rfse.dport_m = l4ip4_m->pdst;
-		flag |= RFST_IPV4_IPV6_MASK;
-		if (l4ip4_m->tos)
-			netdev_warn(si->ndev,
-				    "ToS field is not supported and was ignored\n");
-		break;
-	case TCP_V6_FLOW:
-		l4ip6_h = &fs->h_u.tcp_ip6_spec;
-		l4ip6_m = &fs->m_u.tcp_ip6_spec;
-		flag |= RFST_UDP_TCP_MASK;
-		goto l4ip6;
-	case UDP_V6_FLOW:
-		l4ip6_h = &fs->h_u.udp_ip6_spec;
-		l4ip6_m = &fs->m_u.udp_ip6_spec;
-		flag |= RFST_UDP_TCP | RFST_UDP_TCP_MASK;
-		goto l4ip6;
-	case SCTP_V6_FLOW:
-		l4ip6_h = &fs->h_u.sctp_ip6_spec;
-		l4ip6_m = &fs->m_u.sctp_ip6_spec;
-l4ip6:
-		memcpy(rfse.sip_h, l4ip6_h->ip6src, sizeof(rfse.sip_h));
-		memcpy(rfse.sip_m, l4ip6_m->ip6src, sizeof(rfse.sip_m));
-		memcpy(rfse.dip_h, l4ip6_h->ip6dst, sizeof(rfse.dip_h));
-		memcpy(rfse.dip_m, l4ip6_m->ip6dst, sizeof(rfse.dip_m));
-		rfse.sport_h = l4ip6_h->psrc;
-		rfse.sport_m = l4ip6_m->psrc;
-		rfse.dport_h = l4ip6_h->pdst;
-		rfse.dport_m = l4ip6_m->pdst;
-		flag |= RFST_IPV4_IPV6 | RFST_IPV4_IPV6_MASK;
-		break;
-	case IP_USER_FLOW:
-		l3ip4_h = &fs->h_u.usr_ip4_spec;
-		l3ip4_m = &fs->m_u.usr_ip4_spec;
-		rfse.sip_h[3] = l3ip4_h->ip4src;
-		rfse.sip_m[3] = l3ip4_m->ip4src;
-		rfse.dip_h[3] = l3ip4_h->ip4dst;
-		rfse.dip_m[3] = l3ip4_m->ip4dst;
-		flag |= RFST_IPV4_IPV6_MASK;
-		if (l3ip4_m->tos)
-			netdev_warn(si->ndev,
-				    "ToS field is not supported and was ignored\n");
-		break;
-	case IPV6_USER_FLOW:
-		l3ip6_h = &fs->h_u.usr_ip6_spec;
-		l3ip6_m = &fs->m_u.usr_ip6_spec;
-		memcpy(rfse.sip_h, l3ip6_h->ip6src, sizeof(rfse.sip_h));
-		memcpy(rfse.sip_m, l3ip6_m->ip6src, sizeof(rfse.sip_m));
-		memcpy(rfse.dip_h, l3ip6_h->ip6dst, sizeof(rfse.dip_h));
-		memcpy(rfse.dip_m, l3ip6_m->ip6dst, sizeof(rfse.dip_m));
-		flag |= RFST_IPV4_IPV6 | RFST_IPV4_IPV6_MASK;
-		break;
-	default:
-		return -EOPNOTSUPP;
-	}
-
-	rfse.flags = cpu_to_le16(flag);
-	rfse.result = cpu_to_le16(fs->ring_cookie);
-	rfse.mode = cpu_to_le16(ENETC_RFSE_EN | ENETC_RFSE_MODE_BD);
-
-	return ntmp_v1_rfst_set_entry(&si->ntmp.cbdrs, entry_id, &rfse);
-}
-
-static int enetc_validate_flow_rule(struct net_device *ndev, struct ethtool_rx_flow_spec *fs)
-{
-	struct ethtool_tcpip4_spec *l4ip4_m;
-	struct ethtool_tcpip6_spec *l4ip6_m;
-	struct ethtool_usrip4_spec *l3ip4_m;
-	struct ethtool_usrip6_spec *l3ip6_m;
-
-	switch (fs->flow_type & ~(FLOW_EXT | FLOW_MAC_EXT)) {
-	case TCP_V4_FLOW:
-		l4ip4_m = &fs->m_u.tcp_ip4_spec;
-		goto l4ip4;
-	case UDP_V4_FLOW:
-		l4ip4_m = &fs->m_u.udp_ip4_spec;
-		goto l4ip4;
-	case SCTP_V4_FLOW:
-		l4ip4_m = &fs->m_u.sctp_ip4_spec;
-
-l4ip4:
-		if (l4ip4_m->tos) {
-			netdev_err(ndev, "Unsupport IPv4 tos filter\n");
-			return -EINVAL;
-		}
-		break;
-	case TCP_V6_FLOW:
-		l4ip6_m = &fs->m_u.tcp_ip6_spec;
-		goto l4ip6;
-	case UDP_V6_FLOW:
-		l4ip6_m = &fs->m_u.udp_ip6_spec;
-		goto l4ip6;
-	case SCTP_V6_FLOW:
-		l4ip6_m = &fs->m_u.sctp_ip6_spec;
-
-l4ip6:
-		if (l4ip6_m->tclass) {
-			netdev_err(ndev, "Unsupport IPv6 traffic class filter\n");
-			return -EINVAL;
-		}
-		break;
-	case IP_USER_FLOW:
-		l3ip4_m = &fs->m_u.usr_ip4_spec;
-		if (l3ip4_m->tos) {
-			netdev_err(ndev, "Unsupport IPv4 tos filter\n");
-			return -EINVAL;
-		}
-		break;
-	case IPV6_USER_FLOW:
-		l3ip6_m = &fs->m_u.usr_ip6_spec;
-		if (l3ip6_m->tclass) {
-			netdev_err(ndev, "Unsupport IPv6 traffic class filter\n");
-			return -EINVAL;
-		}
-		break;
-	case ETHER_FLOW:
-		break;
-	default:
-		netdev_err(ndev, "Unsupported flow type (0x%x)\n", fs->flow_type);
-		return -EINVAL;
-	}
-
-	if (fs->flow_type & FLOW_EXT) {
-		if (fs->m_ext.vlan_etype || fs->m_ext.vlan_tci) {
-			netdev_err(ndev, "Unsupport VLAN filter\n");
-			return -EINVAL;
-		}
-	}
-
-	return 0;
-}
-
-static int enetc4_delete_cls_rule(struct enetc_si *si,
-				  struct enetc_cls_rule *cls_rule)
-{
-	struct ntmp_priv *ntmp = &si->ntmp;
-	u32 del_id = cls_rule->entry_id;
-	int err;
-
-	if (cls_rule->is_rfs) {
-		err = ntmp_v1_rfst_delete_entry(&ntmp->cbdrs, del_id);
-		if (err)
-			return err;
-		ntmp_clear_eid_bitmap(ntmp->rfst_eid_bitmap, del_id);
-
-		/* If no RFST entry left, disable RFST lookup */
-		if (bitmap_empty(ntmp->rfst_eid_bitmap,
-				 ntmp->caps.rfst_num_entries))
-			enetc_port_wr(&si->hw, ENETC4_PRFSMR, 0);
-	} else {
-		err = ntmp_ipft_delete_entry(&ntmp->cbdrs, del_id);
-		if (err)
-			return err;
-	}
-
-	memset(cls_rule, 0, sizeof(*cls_rule));
-
-	return 0;
-}
-
-static int enetc4_configure_rxnfc_by_rfs(struct net_device *ndev,
-					 struct ethtool_rxnfc *rxnfc)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct enetc_si *si = priv->si;
-	struct ntmp_priv *ntmp;
-	u32 entry_id, val, i;
-	int err;
-
-	/* TODO: add RFST support for VF */
-	if (!enetc_si_is_pf(si))
-		return -EOPNOTSUPP;
-
-	ntmp = &si->ntmp;
-	i = rxnfc->fs.location;
-
-	switch (rxnfc->cmd) {
-	case ETHTOOL_SRXCLSRLINS:
-		if (rxnfc->fs.ring_cookie >= priv->num_rx_rings)
-			return -EINVAL;
-
-		err = enetc_validate_flow_rule(ndev, &rxnfc->fs);
-		if (err)
-			return err;
-
-		/* If the rule index was used before, we need to delete the
-		 * rule from the IPFT/RFST first, and then add the new rule
-		 * entry into the RFS table.
-		 */
-		if (priv->cls_rules[i].used) {
-			err = enetc4_delete_cls_rule(si, &priv->cls_rules[i]);
-			if (err)
-				return err;
-		}
-
-		entry_id = ntmp_lookup_free_eid(ntmp->rfst_eid_bitmap,
-						ntmp->caps.rfst_num_entries);
-		if (entry_id == NTMP_NULL_ENTRY_ID) {
-			netdev_err(ndev, "No available RFST entry is found");
-			return -ENOSPC;
-		}
-		err = enetc4_set_v1_rfst_entry(si, &rxnfc->fs, entry_id);
-		if (err)
-			return err;
-
-		/* Enable Receive flow steering table lookup. */
-		val = enetc_port_rd(&si->hw, ENETC4_PRFSMR);
-		if (!(val & PRFSMR_RFSE))
-			enetc_port_wr(&si->hw, ENETC4_PRFSMR, PRFSMR_RFSE);
-
-		priv->cls_rules[i].fs = rxnfc->fs;
-		priv->cls_rules[i].used = 1;
-		priv->cls_rules[i].entry_id = entry_id;
-		priv->cls_rules[i].is_rfs = 1;
-		break;
-	case ETHTOOL_SRXCLSRLDEL:
-		if (!priv->cls_rules[i].used)
-			return -EINVAL;
-
-		err = enetc4_delete_cls_rule(si, &priv->cls_rules[i]);
-		if (err)
-			return err;
-
-		break;
-	default:
-		return -EOPNOTSUPP;
-	}
-
-	return 0;
-}
-
-static int enetc4_configure_rxnfc_by_ipft(struct net_device *ndev,
-					  struct ethtool_rxnfc *rxnfc)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct enetc_si *si = priv->si;
-	u32 entry_id, val, i;
-	int err;
-
-	/* ENETC VF does not support Ingress Port Filter Table */
-	if (!enetc_si_is_pf(si))
-		return -EOPNOTSUPP;
-	i = rxnfc->fs.location;
-
-	switch (rxnfc->cmd) {
-	case ETHTOOL_SRXCLSRLINS:
-		/* The hardware doesn't support specify a RX ring/queue
-		 * index to deliver to.
-		 */
-		if (rxnfc->fs.ring_cookie != RX_CLS_FLOW_WAKE &&
-		    rxnfc->fs.ring_cookie != RX_CLS_FLOW_DISC) {
-			netdev_err(ndev,
-				   "Only support WOL and discard rules now\n");
-			return -EINVAL;
-		}
-
-		err = enetc_validate_flow_rule(ndev, &rxnfc->fs);
-		if (err)
-			return err;
-
-		/* If the rule index was used before, we need to delete the
-		 * rule from the IPFT/RFST first, and then add the new rule
-		 * entry into the ingress filter table.
-		 */
-		if (priv->cls_rules[i].used) {
-			err = enetc4_delete_cls_rule(si, &priv->cls_rules[i]);
-			if (err)
-				return err;
-		}
-
-		err = enetc4_set_ipft_entry(si, &rxnfc->fs, &entry_id);
-		if (err)
-			return err;
-
-		val = enetc_port_rd(&si->hw, ENETC4_PIPFCR);
-		if (!(val & PIPFCR_EN))
-			/* Enable ingress port filter table lookup. */
-			enetc_port_wr(&si->hw, ENETC4_PIPFCR, PIPFCR_EN);
-
-		priv->cls_rules[i].fs = rxnfc->fs;
-		priv->cls_rules[i].used = 1;
-		priv->cls_rules[i].entry_id = entry_id;
-		priv->cls_rules[i].is_rfs = 0;
-		break;
-	case ETHTOOL_SRXCLSRLDEL:
-		if (!priv->cls_rules[i].used)
-			return -EINVAL;
-
-		err = enetc4_delete_cls_rule(si, &priv->cls_rules[i]);
-		if (err)
-			return err;
-
-		break;
-	default:
-		return -EOPNOTSUPP;
-	}
-
-	return 0;
-}
-
-static int enetc4_configure_rxnfc(struct net_device *ndev,
-				  struct ethtool_rxnfc *rxnfc)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct enetc_si *si = priv->si;
-	bool is_rfs = false;
-
-	if (rxnfc->fs.location >= priv->max_ipf_entries + si->num_fs_entries)
-		return -EINVAL;
-
-	switch (rxnfc->cmd) {
-	case ETHTOOL_SRXCLSRLINS:
-		if (rxnfc->fs.ring_cookie != RX_CLS_FLOW_WAKE &&
-		    rxnfc->fs.ring_cookie != RX_CLS_FLOW_DISC &&
-		    si->num_fs_entries)
-			is_rfs = true;
-		break;
-	case ETHTOOL_SRXCLSRLDEL:
-		if (priv->cls_rules[rxnfc->fs.location].is_rfs)
-			is_rfs = true;
-		break;
-	default:
-		return -EOPNOTSUPP;
-	}
-
-	if (is_rfs)
-		return enetc4_configure_rxnfc_by_rfs(ndev, rxnfc);
-
-	return enetc4_configure_rxnfc_by_ipft(ndev, rxnfc);
-}
-
-static int enetc_configure_rxnfc(struct net_device *ndev, struct ethtool_rxnfc *rxnfc)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct enetc_si *si = priv->si;
 	int err;
 
 	switch (rxnfc->cmd) {
 	case ETHTOOL_SRXCLSRLINS:
-		if (rxnfc->fs.location >= si->num_fs_entries)
+		if (rxnfc->fs.location >= priv->si->num_fs_entries)
 			return -EINVAL;
 
 		if (rxnfc->fs.ring_cookie >= priv->num_rx_rings &&
 		    rxnfc->fs.ring_cookie != RX_CLS_FLOW_DISC)
 			return -EINVAL;
 
-		err = enetc_set_cls_entry(si, &rxnfc->fs, true);
+		err = enetc_set_cls_entry(priv->si, &rxnfc->fs, true);
 		if (err)
 			return err;
 		priv->cls_rules[rxnfc->fs.location].fs = rxnfc->fs;
 		priv->cls_rules[rxnfc->fs.location].used = 1;
 		break;
 	case ETHTOOL_SRXCLSRLDEL:
-		if (rxnfc->fs.location >= si->num_fs_entries)
+		if (rxnfc->fs.location >= priv->si->num_fs_entries)
 			return -EINVAL;
 
-		err = enetc_set_cls_entry(si, &rxnfc->fs, false);
+		err = enetc_set_cls_entry(priv->si, &rxnfc->fs, false);
 		if (err)
 			return err;
 		priv->cls_rules[rxnfc->fs.location].used = 0;
@@ -1661,16 +672,6 @@ static int enetc_configure_rxnfc(struct net_device *ndev, struct ethtool_rxnfc *
 	}
 
 	return 0;
-}
-
-static int enetc_set_rxnfc(struct net_device *ndev, struct ethtool_rxnfc *rxnfc)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-
-	if (is_enetc_rev1(priv->si))
-		return enetc_configure_rxnfc(ndev, rxnfc);
-	else
-		return enetc4_configure_rxnfc(ndev, rxnfc);
 }
 
 static u32 enetc_get_rxfh_key_size(struct net_device *ndev)
@@ -1693,48 +694,32 @@ static int enetc_get_rxfh(struct net_device *ndev,
 			  struct ethtool_rxfh_param *rxfh)
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct enetc_si *si = priv->si;
-	struct enetc_hw *hw = &si->hw;
+	struct enetc_hw *hw = &priv->si->hw;
 	int err = 0, i;
 
 	/* return hash function */
 	rxfh->hfunc = ETH_RSS_HASH_TOP;
 
 	/* return hash key */
-	if (rxfh->key && enetc_si_is_pf(si)) {
-		u32 reg_off;
-
-		for (i = 0; i < ENETC_RSSHASH_KEY_SIZE / 4; i++) {
-			if (is_enetc_rev1(si))
-				reg_off = ENETC_PRSSK(i);
-			else
-				reg_off = ENETC4_PRSSKR(i);
-
-			((u32 *)rxfh->key)[i] = enetc_port_rd(hw, reg_off);
-		}
-	}
+	if (rxfh->key && hw->port)
+		for (i = 0; i < ENETC_RSSHASH_KEY_SIZE / 4; i++)
+			((u32 *)rxfh->key)[i] = enetc_port_rd(hw,
+							      ENETC_PRSSK(i));
 
 	/* return RSS table */
-	if (rxfh->indir) {
-		if (si->get_rss_table)
-			err = si->get_rss_table(si, rxfh->indir, si->num_rss);
-		else
-			err = -EOPNOTSUPP;
-	}
+	if (rxfh->indir)
+		err = enetc_get_rss_table(priv->si, rxfh->indir,
+					  priv->si->num_rss);
 
 	return err;
 }
 
 void enetc_set_rss_key(struct enetc_hw *hw, const u8 *bytes)
 {
-	struct enetc_si *si = container_of(hw, struct enetc_si, hw);
 	int i;
 
 	for (i = 0; i < ENETC_RSSHASH_KEY_SIZE / 4; i++)
-		if (is_enetc_rev1(si))
-			enetc_port_wr(hw, ENETC_PRSSK(i), ((u32 *)bytes)[i]);
-		else
-			enetc_port_wr(hw, ENETC4_PRSSKR(i), ((u32 *)bytes)[i]);
+		enetc_port_wr(hw, ENETC_PRSSK(i), ((u32 *)bytes)[i]);
 }
 EXPORT_SYMBOL_GPL(enetc_set_rss_key);
 
@@ -1743,40 +728,23 @@ static int enetc_set_rxfh(struct net_device *ndev,
 			  struct netlink_ext_ack *extack)
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct enetc_si *si = priv->si;
-	struct enetc_hw *hw = &si->hw;
+	struct enetc_hw *hw = &priv->si->hw;
 	int err = 0;
 
 	if (rxfh->hfunc != ETH_RSS_HASH_NO_CHANGE &&
-	    rxfh->hfunc != ETH_RSS_HASH_TOP) {
-		netdev_err(ndev, "unsupported hash function\n");
+	    rxfh->hfunc != ETH_RSS_HASH_TOP)
 		return -EOPNOTSUPP;
-	}
 
 	/* set hash key, if PF */
-	if (rxfh->key && enetc_si_is_pf(si))
+	if (rxfh->key && hw->port)
 		enetc_set_rss_key(hw, rxfh->key);
 
 	/* set RSS table */
-	if (rxfh->indir) {
-		if (si->set_rss_table)
-			err = si->set_rss_table(si, rxfh->indir, si->num_rss);
-		else
-			err = -EOPNOTSUPP;
-	}
+	if (rxfh->indir)
+		err = enetc_set_rss_table(priv->si, rxfh->indir,
+					  priv->si->num_rss);
 
 	return err;
-}
-
-static void enetc_get_channels(struct net_device *ndev,
-			       struct ethtool_channels *ch)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-
-	ch->max_rx = priv->num_rx_rings;
-	ch->max_tx = priv->num_tx_rings;
-	ch->rx_count = priv->num_rx_rings;
-	ch->tx_count = priv->num_tx_rings;
 }
 
 static void enetc_get_ringparam(struct net_device *ndev,
@@ -1786,6 +754,8 @@ static void enetc_get_ringparam(struct net_device *ndev,
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
 
+	ring->rx_max_pending = priv->rx_bd_count;
+	ring->tx_max_pending = priv->tx_bd_count;
 	ring->rx_pending = priv->rx_bd_count;
 	ring->tx_pending = priv->tx_bd_count;
 
@@ -1802,82 +772,6 @@ static void enetc_get_ringparam(struct net_device *ndev,
 		if (val != priv->tx_bd_count)
 			netif_err(priv, hw, ndev, "TxBDR[TBLENR] = %d!\n", val);
 	}
-
-	kernel_ring->rx_buf_len = ENETC_RXB_TRUESIZE(priv->page_order);
-}
-
-static int enetc_check_ringparm(struct enetc_ndev_priv *priv,
-				struct ethtool_ringparam *param,
-				struct kernel_ethtool_ringparam *kernel_param,
-				struct netlink_ext_ack *extack)
-{
-	if (kernel_param->rx_buf_len) {
-		u32 page_size = kernel_param->rx_buf_len << 1;
-		int max_order = get_order(SZ_64K);
-		int order = get_order(page_size);
-
-		page_size = PAGE_SIZE << order;
-		if ((page_size >> 1) != kernel_param->rx_buf_len ||
-		    order > max_order) {
-			NL_SET_ERR_MSG_FMT_MOD(extack,
-					       "rx-buf-len should be 2^i * %lu, i <= %d",
-					       PAGE_SIZE >> 1, max_order);
-			return -EINVAL;
-		}
-	}
-
-	return 0;
-}
-
-static int enetc_reconfigure_rxbuf_len_cb(struct enetc_ndev_priv *priv,
-					  void *ctx)
-{
-	u32 rx_buf_len = *(u32 *)ctx;
-	u32 page_size;
-	int i;
-
-	/* Because each RX BD uses half a page as its buffer, so the
-	 * page size is rx_buf_len * 2.
-	 */
-	page_size = rx_buf_len << 1;
-	priv->page_order = get_order(page_size);
-
-	for (i = 0; i < priv->num_rx_rings; i++) {
-		struct enetc_bdr *rx_ring = priv->rx_ring[i];
-
-		rx_ring->page_order = priv->page_order;
-		rx_ring->xdp.rxq.frag_size = ENETC_RXB_DMA_SIZE_XDP(priv->page_order);
-	}
-
-	return 0;
-}
-
-static int enetc_set_ringparam(struct net_device *ndev,
-			       struct ethtool_ringparam *param,
-			       struct kernel_ethtool_ringparam *kernel_param,
-			       struct netlink_ext_ack *extack)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	int err;
-
-	err = enetc_check_ringparm(priv, param, kernel_param, extack);
-	if (err)
-		return err;
-
-	if (kernel_param->rx_buf_len &&
-	    kernel_param->rx_buf_len != ENETC_RXB_TRUESIZE(priv->page_order)) {
-		bool extended = !!(priv->active_offloads & ENETC_F_RX_TSTAMP);
-
-		err = enetc_reconfigure(priv, extended,
-					enetc_reconfigure_rxbuf_len_cb,
-					&kernel_param->rx_buf_len);
-		if (err) {
-			NL_SET_ERR_MSG_MOD(extack, "Failed to reconfigure enetc");
-			return err;
-		}
-	}
-
-	return 0;
 }
 
 static int enetc_get_coalesce(struct net_device *ndev,
@@ -1887,10 +781,9 @@ static int enetc_get_coalesce(struct net_device *ndev,
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
 	struct enetc_int_vector *v = priv->int_vector[0];
-	u64 clk_freq = priv->si->clk_freq;
 
-	ic->tx_coalesce_usecs = enetc_cycles_to_usecs(priv->tx_ictt, clk_freq);
-	ic->rx_coalesce_usecs = enetc_cycles_to_usecs(v->rx_ictt, clk_freq);
+	ic->tx_coalesce_usecs = enetc_cycles_to_usecs(priv->tx_ictt);
+	ic->rx_coalesce_usecs = enetc_cycles_to_usecs(v->rx_ictt);
 
 	ic->tx_max_coalesced_frames = ENETC_TXIC_PKTTHR;
 	ic->rx_max_coalesced_frames = ENETC_RXIC_PKTTHR;
@@ -1906,13 +799,12 @@ static int enetc_set_coalesce(struct net_device *ndev,
 			      struct netlink_ext_ack *extack)
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	u64 clk_freq = priv->si->clk_freq;
 	u32 rx_ictt, tx_ictt;
 	int i, ic_mode;
 	bool changed;
 
-	tx_ictt = enetc_usecs_to_cycles(ic->tx_coalesce_usecs, clk_freq);
-	rx_ictt = enetc_usecs_to_cycles(ic->rx_coalesce_usecs, clk_freq);
+	tx_ictt = enetc_usecs_to_cycles(ic->tx_coalesce_usecs);
+	rx_ictt = enetc_usecs_to_cycles(ic->rx_coalesce_usecs);
 
 	if (ic->rx_max_coalesced_frames != ENETC_RXIC_PKTTHR)
 		return -EOPNOTSUPP;
@@ -1954,83 +846,37 @@ static int enetc_set_coalesce(struct net_device *ndev,
 	return 0;
 }
 
-static struct pci_dev *enetc4_get_default_timer_pdev(struct enetc_si *si)
-{
-	int domain, bus_number, devfn;
-
-	domain = pci_domain_nr(si->pdev->bus);
-	bus_number = si->pdev->bus->number;
-	switch (si->revision) {
-	case ENETC_REV_4_1:
-		devfn = PCI_DEVFN(24, 0);
-		break;
-	case ENETC_REV_4_3:
-		devfn = PCI_DEVFN(0, 1);
-		break;
-	default:
-		return NULL;
-	}
-
-	return pci_get_domain_bus_and_slot(domain, bus_number, devfn);
-}
-
-static struct pci_dev *enetc_get_timer_pdev(struct enetc_ndev_priv *priv)
-{
-	struct fwnode_handle *timer_fwnode;
-	struct enetc_si *si = priv->si;
-	struct device_node *timer_np;
-
-	timer_np = of_parse_phandle(si->pdev->dev.of_node, "nxp,ptp-timer", 0);
-	if (!timer_np)
-		return enetc4_get_default_timer_pdev(si);
-
-	timer_fwnode = of_fwnode_handle(timer_np);
-	of_node_put(timer_np);
-	if (!timer_fwnode)
-		return NULL;
-
-	return to_pci_dev(timer_fwnode->dev);
-}
-
 static int enetc_get_ts_info(struct net_device *ndev,
 			     struct kernel_ethtool_ts_info *info)
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct pci_dev *timer_pdev;
 	int *phc_idx;
 
-	if (is_enetc_rev1(priv->si)) {
-		phc_idx = symbol_get(enetc_phc_index);
-		if (phc_idx) {
-			info->phc_index = *phc_idx;
-			symbol_put(enetc_phc_index);
-		}
-	} else {
-		timer_pdev = enetc_get_timer_pdev(priv);
-		info->phc_index = netc_timer_get_phc_index(timer_pdev);
-		if (info->phc_index < 0) {
-			info->so_timestamping = SOF_TIMESTAMPING_TX_SOFTWARE;
-			return 0;
-		}
+	phc_idx = symbol_get(enetc_phc_index);
+	if (phc_idx) {
+		info->phc_index = *phc_idx;
+		symbol_put(enetc_phc_index);
 	}
 
-	if (enetc_ptp_clock_is_enabled(priv->si)) {
-		info->so_timestamping = SOF_TIMESTAMPING_TX_HARDWARE |
-					SOF_TIMESTAMPING_RX_HARDWARE |
-					SOF_TIMESTAMPING_RAW_HARDWARE |
-					SOF_TIMESTAMPING_TX_SOFTWARE;
-
-		info->tx_types = (1 << HWTSTAMP_TX_OFF) |
-				 (1 << HWTSTAMP_TX_ON);
-
-		if (enetc_si_is_pf(priv->si))
-			info->tx_types |= (1 << HWTSTAMP_TX_ONESTEP_SYNC);
-
-		info->rx_filters = (1 << HWTSTAMP_FILTER_NONE) |
-				   (1 << HWTSTAMP_FILTER_ALL);
-	} else {
+	if (!IS_ENABLED(CONFIG_FSL_ENETC_PTP_CLOCK)) {
 		info->so_timestamping = SOF_TIMESTAMPING_TX_SOFTWARE;
+
+		return 0;
 	}
+
+	info->so_timestamping = SOF_TIMESTAMPING_TX_HARDWARE |
+				SOF_TIMESTAMPING_RX_HARDWARE |
+				SOF_TIMESTAMPING_RAW_HARDWARE |
+				SOF_TIMESTAMPING_TX_SOFTWARE;
+
+	info->tx_types = (1 << HWTSTAMP_TX_OFF) |
+			 (1 << HWTSTAMP_TX_ON);
+
+	if (enetc_si_is_pf(priv->si))
+		info->tx_types |= (1 << HWTSTAMP_TX_ONESTEP_SYNC);
+
+	info->rx_filters = (1 << HWTSTAMP_FILTER_NONE) |
+			   (1 << HWTSTAMP_FILTER_ALL);
 
 	return 0;
 }
@@ -2038,162 +884,26 @@ static int enetc_get_ts_info(struct net_device *ndev,
 static void enetc_get_wol(struct net_device *dev,
 			  struct ethtool_wolinfo *wol)
 {
-	struct enetc_ndev_priv *priv = netdev_priv(dev);
-	struct enetc_si *si = priv->si;
-	struct enetc_pf *pf;
-
 	wol->supported = 0;
 	wol->wolopts = 0;
-	pf = enetc_si_priv(si);
 
-	if (pf->caps.wol) {
-		if (device_can_wakeup(priv->dev)) {
-			wol->supported = WAKE_MAGIC;
-			wol->wolopts = priv->wolopts;
-		}
-	} else {
-		if (dev->phydev)
-			phy_ethtool_get_wol(dev->phydev, wol);
-	}
+	if (dev->phydev)
+		phy_ethtool_get_wol(dev->phydev, wol);
 }
 
 static int enetc_set_wol(struct net_device *dev,
 			 struct ethtool_wolinfo *wol)
 {
-	struct enetc_ndev_priv *priv = netdev_priv(dev);
-	struct enetc_si *si = priv->si;
-	u32 support = WAKE_MAGIC;
-	struct enetc_pf *pf;
-	int err;
+	int ret;
 
-	pf = enetc_si_priv(si);
-
-	if (pf->caps.wol) {
-		if (!device_can_wakeup(priv->dev) || wol->wolopts & ~support)
-			return -EOPNOTSUPP;
-
-		if (wol->wolopts == priv->wolopts)
-			return 0;
-
-		if (wol->wolopts) {
-			err = enetc4_set_wol_mg_ipft_entry(priv);
-			if (err)
-				return err;
-			if (priv->rcec && netc_ierb_may_wakeonlan() == 0) {
-				priv->rcec->dev_flags |= PCI_DEV_FLAGS_NO_D3;
-				device_set_wakeup_enable(&priv->rcec->dev, 1);
-			}
-			netc_ierb_enable_wakeonlan();
-			netdev_info(dev, "enetc: wakeup enable\n");
-		} else {
-			netc_ierb_disable_wakeonlan();
-			if (priv->rcec && netc_ierb_may_wakeonlan() == 0) {
-				device_set_wakeup_enable(&priv->rcec->dev, 0);
-				priv->rcec->dev_flags &= ~PCI_DEV_FLAGS_NO_D3;
-			}
-			err = ntmp_ipft_delete_entry(&si->ntmp.cbdrs,
-						     priv->ipt_wol_eid);
-			if (err)
-				return err;
-			netdev_info(dev, "enetc: wakeup disable\n");
-		}
-
-		priv->wolopts = wol->wolopts;
-	} else {
-		if (!dev->phydev)
-			return -EOPNOTSUPP;
-
-		err = phy_ethtool_set_wol(dev->phydev, wol);
-		if (!err) {
-			device_set_wakeup_enable(&dev->dev, wol->wolopts);
-			return err;
-		}
-	}
-
-	return 0;
-}
-
-static int enetc_us_to_tx_cycle(struct net_device *dev, u32 *us)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(dev);
-	u32 cycle, max_us;
-
-	max_us = enetc_cycles_to_usecs(PM_EEE_TIMER, priv->si->clk_freq);
-	if (*us > max_us) {
-		netdev_info(dev, "ENETC supports maximum tx_lpi_timer: %uus, using %uus instead.\n",
-			    max_us, max_us);
-		*us = max_us;
-	}
-	cycle = enetc_usecs_to_cycles(*us, priv->si->clk_freq);
-
-	return cycle;
-}
-
-void enetc_eee_mode_set(struct net_device *dev, bool enable)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(dev);
-	unsigned int sleep_cycle = 0, wake_cycle = 0;
-	struct ethtool_keee *eee = &priv->eee;
-	struct enetc_si *si = priv->si;
-
-	if (eee->eee_active) {
-		if (enable) {
-			sleep_cycle = enetc_us_to_tx_cycle(dev, &eee->tx_lpi_timer);
-			wake_cycle = sleep_cycle;
-		} else {
-			eee->tx_lpi_timer = 0;
-		}
-		eee->eee_enabled = enable;
-	}
-	eee->tx_lpi_enabled = eee->eee_active;
-
-	enetc_port_mac_wr(si, ENETC4_PM_SLEEP_TIMER(0), sleep_cycle);
-	enetc_port_mac_wr(si, ENETC4_PM_LPWAKE_TIMER(0), wake_cycle);
-}
-EXPORT_SYMBOL_GPL(enetc_eee_mode_set);
-
-static int enetc_ethtool_op_get_eee(struct net_device *dev,
-				    struct ethtool_keee *edata)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(dev);
-	struct enetc_si *si = priv->si;
-
-	if (is_enetc_rev1(si))
+	if (!dev->phydev)
 		return -EOPNOTSUPP;
 
-	edata->eee_enabled = priv->eee.eee_enabled;
-	edata->tx_lpi_timer = priv->eee.tx_lpi_timer;
-	edata->tx_lpi_enabled = priv->eee.tx_lpi_enabled;
+	ret = phy_ethtool_set_wol(dev->phydev, wol);
+	if (!ret)
+		device_set_wakeup_enable(&dev->dev, wol->wolopts);
 
-	return phylink_ethtool_get_eee(priv->phylink, edata);
-}
-
-static int enetc_ethtool_op_set_eee(struct net_device *dev,
-				    struct ethtool_keee *edata)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(dev);
-	struct ethtool_keee *eee = &priv->eee;
-
-	if (is_enetc_rev1(priv->si))
-		return -EOPNOTSUPP;
-
-	if (!netif_running(dev))
-		return -ENETDOWN;
-
-	eee->tx_lpi_timer = edata->tx_lpi_timer;
-
-	if (!edata->eee_enabled || !edata->tx_lpi_enabled ||
-	    !edata->tx_lpi_timer) {
-		enetc_eee_mode_set(dev, false);
-		if (edata->eee_enabled) {
-			netdev_info(dev, "Please set tx_lpi_timer at same time. EEE not enabled.\n");
-			edata->eee_enabled = false;
-		}
-	} else {
-		enetc_eee_mode_set(dev, true);
-	}
-
-	return phylink_ethtool_set_eee(priv->phylink, edata);
+	return ret;
 }
 
 static void enetc_get_pauseparam(struct net_device *dev,
@@ -2244,21 +954,12 @@ static void enetc_get_mm_stats(struct net_device *ndev,
 	if (!(si->hw_features & ENETC_SI_F_QBU))
 		return;
 
-	if (is_enetc_rev1(si)) {
-		s->MACMergeFrameAssErrorCount = enetc_port_rd(hw, ENETC_MMFAECR);
-		s->MACMergeFrameSmdErrorCount = enetc_port_rd(hw, ENETC_MMFSECR);
-		s->MACMergeFrameAssOkCount = enetc_port_rd(hw, ENETC_MMFAOCR);
-		s->MACMergeFragCountRx = enetc_port_rd(hw, ENETC_MMFCRXR);
-		s->MACMergeFragCountTx = enetc_port_rd(hw, ENETC_MMFCTXR);
-		s->MACMergeHoldCount = enetc_port_rd(hw, ENETC_MMHCR);
-	} else {
-		s->MACMergeFrameAssErrorCount = enetc_port_rd(hw, ENETC4_MMFAECR);
-		s->MACMergeFrameSmdErrorCount = enetc_port_rd(hw, ENETC4_MMFSECR);
-		s->MACMergeFrameAssOkCount = enetc_port_rd(hw, ENETC4_MMFAOCR);
-		s->MACMergeFragCountRx = enetc_port_rd(hw, ENETC4_MMFCRXR);
-		s->MACMergeFragCountTx = enetc_port_rd(hw, ENETC4_MMFCTXR);
-		s->MACMergeHoldCount = enetc_port_rd(hw, ENETC4_MMHCR);
-	}
+	s->MACMergeFrameAssErrorCount = enetc_port_rd(hw, ENETC_MMFAECR);
+	s->MACMergeFrameSmdErrorCount = enetc_port_rd(hw, ENETC_MMFSECR);
+	s->MACMergeFrameAssOkCount = enetc_port_rd(hw, ENETC_MMFAOCR);
+	s->MACMergeFragCountRx = enetc_port_rd(hw, ENETC_MMFCRXR);
+	s->MACMergeFragCountTx = enetc_port_rd(hw, ENETC_MMFCTXR);
+	s->MACMergeHoldCount = enetc_port_rd(hw, ENETC_MMHCR);
 }
 
 static int enetc_get_mm(struct net_device *ndev, struct ethtool_mm_state *state)
@@ -2273,15 +974,10 @@ static int enetc_get_mm(struct net_device *ndev, struct ethtool_mm_state *state)
 
 	mutex_lock(&priv->mm_lock);
 
-	if (is_enetc_rev1(si)) {
-		val = enetc_port_rd(hw, ENETC_PFPMR);
-		state->pmac_enabled = !!(val & ENETC_PFPMR_PMACE);
+	val = enetc_port_rd(hw, ENETC_PFPMR);
+	state->pmac_enabled = !!(val & ENETC_PFPMR_PMACE);
 
-		val = enetc_port_rd(hw, ENETC_MMCSR);
-	} else {
-		val = enetc_port_rd(hw, ENETC4_MMCSR);
-		state->pmac_enabled = !!(val & MMCSR_ME);
-	}
+	val = enetc_port_rd(hw, ENETC_MMCSR);
 
 	switch (ENETC_MMCSR_GET_VSTS(val)) {
 	case 0:
@@ -2337,17 +1033,6 @@ static int enetc_mm_wait_tx_active(struct enetc_hw *hw, int verify_time)
 				 true, hw, ENETC_MMCSR);
 }
 
-static int enetc4_mm_wait_tx_active(struct enetc_hw *hw, int verify_time)
-{
-	int timeout = verify_time * USEC_PER_MSEC * ENETC_MM_VERIFY_RETRIES;
-	u32 val;
-
-	return read_poll_timeout(enetc_port_rd, val,
-				 MMCSR_GET_VSTS(val) == MMCSR_VSTS_SUCCESSFUL,
-				 ENETC_MM_VERIFY_SLEEP_US, timeout,
-				 true, hw, ENETC4_MMCSR);
-}
-
 static void enetc_set_ptcfpr(struct enetc_hw *hw, u8 preemptible_tcs)
 {
 	u32 val;
@@ -2365,51 +1050,30 @@ static void enetc_set_ptcfpr(struct enetc_hw *hw, u8 preemptible_tcs)
 	}
 }
 
-static void enetc4_set_pfpcr(struct enetc_hw *hw, u8 preemptible_tcs)
-{
-	enetc_port_wr(hw, ENETC4_PFPCR, preemptible_tcs);
-}
-
 /* ENETC does not have an IRQ to notify changes to the MAC Merge TX status
  * (active/inactive), but the preemptible traffic classes should only be
  * committed to hardware once TX is active. Resort to polling.
  */
 void enetc_mm_commit_preemptible_tcs(struct enetc_ndev_priv *priv)
 {
-	struct enetc_si *si = priv->si;
-	struct enetc_hw *hw = &si->hw;
+	struct enetc_hw *hw = &priv->si->hw;
 	u8 preemptible_tcs = 0;
 	u32 val;
 	int err;
 
-	if (is_enetc_rev1(si)) {
-		val = enetc_port_rd(hw, ENETC_MMCSR);
-		if (!(val & ENETC_MMCSR_ME))
-			goto out;
+	val = enetc_port_rd(hw, ENETC_MMCSR);
+	if (!(val & ENETC_MMCSR_ME))
+		goto out;
 
-		if (!(val & ENETC_MMCSR_VDIS)) {
-			err = enetc_mm_wait_tx_active(hw, ENETC_MMCSR_GET_VT(val));
-			if (err)
-				goto out;
-		}
-	} else {
-		val = enetc_port_rd(hw, ENETC4_MMCSR);
-		if (!(val & MMCSR_ME))
+	if (!(val & ENETC_MMCSR_VDIS)) {
+		err = enetc_mm_wait_tx_active(hw, ENETC_MMCSR_GET_VT(val));
+		if (err)
 			goto out;
-
-		if (!(val & MMCSR_VDIS)) {
-			err = enetc4_mm_wait_tx_active(hw, MMCSR_GET_VT(val));
-			if (err)
-				goto out;
-		}
 	}
 
 	preemptible_tcs = priv->preemptible_tcs;
 out:
-	if (is_enetc_rev1(si))
-		enetc_set_ptcfpr(hw, preemptible_tcs);
-	else
-		enetc4_set_pfpcr(hw, preemptible_tcs);
+	enetc_set_ptcfpr(hw, preemptible_tcs);
 }
 
 /* FIXME: Workaround for the link partner's verification failing if ENETC
@@ -2418,32 +1082,32 @@ out:
  */
 static void enetc_restart_emac_rx(struct enetc_si *si)
 {
-	struct enetc_hw *hw = &si->hw;
-	u32 val;
+	u32 val = enetc_port_rd(&si->hw, ENETC_PM0_CMD_CFG);
 
-	if (is_enetc_rev1(si)) {
-		val = enetc_port_rd(hw, ENETC_PM0_CMD_CFG);
+	enetc_port_wr(&si->hw, ENETC_PM0_CMD_CFG, val & ~ENETC_PM0_RX_EN);
 
-		enetc_port_wr(hw, ENETC_PM0_CMD_CFG, val & ~ENETC_PM0_RX_EN);
-
-		if (val & ENETC_PM0_RX_EN)
-			enetc_port_wr(hw, ENETC_PM0_CMD_CFG, val);
-	} else {
-		val = enetc_port_rd(hw, ENETC4_PM_CMD_CFG(0));
-
-		enetc_port_wr(hw, ENETC4_PM_CMD_CFG(0), val & ~PM_CMD_CFG_RX_EN);
-
-		if (val & PM_CMD_CFG_RX_EN)
-			enetc_port_wr(hw, ENETC4_PM_CMD_CFG(0), val);
-	}
+	if (val & ENETC_PM0_RX_EN)
+		enetc_port_wr(&si->hw, ENETC_PM0_CMD_CFG, val);
 }
 
-static void enetc_mm_config(struct enetc_ndev_priv *priv, struct ethtool_mm_cfg *cfg,
-			    u32 add_frag_size)
+static int enetc_set_mm(struct net_device *ndev, struct ethtool_mm_cfg *cfg,
+			struct netlink_ext_ack *extack)
 {
+	struct enetc_ndev_priv *priv = netdev_priv(ndev);
+	struct enetc_hw *hw = &priv->si->hw;
 	struct enetc_si *si = priv->si;
-	struct enetc_hw *hw = &si->hw;
-	u32 val;
+	u32 val, add_frag_size;
+	int err;
+
+	if (!(si->hw_features & ENETC_SI_F_QBU))
+		return -EOPNOTSUPP;
+
+	err = ethtool_mm_frag_size_min_to_add(cfg->tx_min_frag_size,
+					      &add_frag_size, extack);
+	if (err)
+		return err;
+
+	mutex_lock(&priv->mm_lock);
 
 	val = enetc_port_rd(hw, ENETC_PFPMR);
 	if (cfg->pmac_enabled)
@@ -2480,87 +1144,9 @@ static void enetc_mm_config(struct enetc_ndev_priv *priv, struct ethtool_mm_cfg 
 
 	enetc_port_wr(hw, ENETC_MMCSR, val);
 
-	enetc_restart_emac_rx(si);
+	enetc_restart_emac_rx(priv->si);
 
 	enetc_mm_commit_preemptible_tcs(priv);
-}
-
-static void enetc4_mm_config(struct enetc_ndev_priv *priv, struct ethtool_mm_cfg *cfg,
-			     u32 add_frag_size)
-{
-	struct enetc_si *si = priv->si;
-	struct enetc_hw *hw = &si->hw;
-	u32 val;
-
-	val = enetc_port_rd(hw, ENETC4_MMCSR);
-	if (cfg->pmac_enabled)
-		val = u32_replace_bits(val, MMCSR_ME_4B_BOUNDARY, MMCSR_ME);
-	else
-		val = u32_replace_bits(val, 0, MMCSR_ME);
-
-	if (cfg->verify_enabled)
-		val &= ~MMCSR_VDIS;
-	else
-		val |= MMCSR_VDIS;
-
-	if (cfg->tx_enabled) {
-		priv->active_offloads |= ENETC_F_QBU;
-
-		/* When preemption is enabled on a port, IEEE 1588 PTP
-		 * one-step timestamping is not supported.
-		 */
-		priv->active_offloads &= ~ENETC_F_TX_ONESTEP_SYNC_TSTAMP;
-	} else {
-		priv->active_offloads &= ~ENETC_F_QBU;
-	}
-
-	/* If link is up, enable/disable MAC Merge right away */
-	if (!(val & MMCSR_LINK_FAIL)) {
-		if (!!(priv->active_offloads & ENETC_F_QBU)) {
-			val = u32_replace_bits(val, MMCSR_ME_4B_BOUNDARY, MMCSR_ME);
-
-			/* When preemption is enabled, generation of PAUSE must be
-			 * disabled.
-			 */
-			enetc_port_wr(hw, ENETC4_PPAUONTR, 0);
-			enetc_port_wr(hw, ENETC4_PPAUOFFTR, 0);
-		} else {
-			val = u32_replace_bits(val, 0, MMCSR_ME);
-		}
-	}
-
-	val = u32_replace_bits(val, cfg->verify_time, MMCSR_VT);
-	val = u32_replace_bits(val, add_frag_size, MMCSR_RAFS);
-
-	enetc_port_wr(hw, ENETC4_MMCSR, val);
-
-	enetc_restart_emac_rx(si);
-
-	enetc_mm_commit_preemptible_tcs(priv);
-}
-
-static int enetc_set_mm(struct net_device *ndev, struct ethtool_mm_cfg *cfg,
-			struct netlink_ext_ack *extack)
-{
-	struct enetc_ndev_priv *priv = netdev_priv(ndev);
-	struct enetc_si *si = priv->si;
-	u32 add_frag_size;
-	int err;
-
-	if (!(si->hw_features & ENETC_SI_F_QBU))
-		return -EOPNOTSUPP;
-
-	err = ethtool_mm_frag_size_min_to_add(cfg->tx_min_frag_size,
-					      &add_frag_size, extack);
-	if (err)
-		return err;
-
-	mutex_lock(&priv->mm_lock);
-
-	if (is_enetc_rev1(si))
-		enetc_mm_config(priv, cfg, add_frag_size);
-	else
-		enetc4_mm_config(priv, cfg, add_frag_size);
 
 	mutex_unlock(&priv->mm_lock);
 
@@ -2576,42 +1162,24 @@ static int enetc_set_mm(struct net_device *ndev, struct ethtool_mm_cfg *cfg,
  */
 void enetc_mm_link_state_update(struct enetc_ndev_priv *priv, bool link)
 {
-	struct enetc_si *si = priv->si;
-	struct enetc_hw *hw = &si->hw;
+	struct enetc_hw *hw = &priv->si->hw;
 	u32 val;
 
 	mutex_lock(&priv->mm_lock);
 
-	if (is_enetc_rev1(si)) {
-		val = enetc_port_rd(hw, ENETC_MMCSR);
+	val = enetc_port_rd(hw, ENETC_MMCSR);
 
-		if (link) {
-			val &= ~ENETC_MMCSR_LINK_FAIL;
-			if (priv->active_offloads & ENETC_F_QBU)
-				val |= ENETC_MMCSR_ME;
-		} else {
-			val |= ENETC_MMCSR_LINK_FAIL;
-			if (priv->active_offloads & ENETC_F_QBU)
-				val &= ~ENETC_MMCSR_ME;
-		}
-
-		enetc_port_wr(hw, ENETC_MMCSR, val);
+	if (link) {
+		val &= ~ENETC_MMCSR_LINK_FAIL;
+		if (priv->active_offloads & ENETC_F_QBU)
+			val |= ENETC_MMCSR_ME;
 	} else {
-		val = enetc_port_rd(hw, ENETC4_MMCSR);
-
-		if (link) {
-			val &= ~MMCSR_LINK_FAIL;
-			if (priv->active_offloads & ENETC_F_QBU)
-				val = u32_replace_bits(val, MMCSR_ME_4B_BOUNDARY,
-						       MMCSR_ME);
-		} else {
-			val |= MMCSR_LINK_FAIL;
-			if (priv->active_offloads & ENETC_F_QBU)
-				val = u32_replace_bits(val, 0, MMCSR_ME);
-		}
-
-		enetc_port_wr(hw, ENETC4_MMCSR, val);
+		val |= ENETC_MMCSR_LINK_FAIL;
+		if (priv->active_offloads & ENETC_F_QBU)
+			val &= ~ENETC_MMCSR_ME;
 	}
+
+	enetc_port_wr(hw, ENETC_MMCSR, val);
 
 	enetc_mm_commit_preemptible_tcs(priv);
 
@@ -2623,7 +1191,6 @@ static const struct ethtool_ops enetc_pf_ethtool_ops = {
 	.supported_coalesce_params = ETHTOOL_COALESCE_USECS |
 				     ETHTOOL_COALESCE_MAX_FRAMES |
 				     ETHTOOL_COALESCE_USE_ADAPTIVE_RX,
-	.supported_ring_params = ETHTOOL_RING_USE_RX_BUF_LEN,
 	.get_regs_len = enetc_get_reglen,
 	.get_regs = enetc_get_regs,
 	.get_sset_count = enetc_get_sset_count,
@@ -2639,9 +1206,7 @@ static const struct ethtool_ops enetc_pf_ethtool_ops = {
 	.get_rxfh_indir_size = enetc_get_rxfh_indir_size,
 	.get_rxfh = enetc_get_rxfh,
 	.set_rxfh = enetc_set_rxfh,
-	.get_channels = enetc_get_channels,
 	.get_ringparam = enetc_get_ringparam,
-	.set_ringparam = enetc_set_ringparam,
 	.get_coalesce = enetc_get_coalesce,
 	.set_coalesce = enetc_set_coalesce,
 	.get_link_ksettings = enetc_get_link_ksettings,
@@ -2650,8 +1215,6 @@ static const struct ethtool_ops enetc_pf_ethtool_ops = {
 	.get_ts_info = enetc_get_ts_info,
 	.get_wol = enetc_get_wol,
 	.set_wol = enetc_set_wol,
-	.get_eee = enetc_ethtool_op_get_eee,
-	.set_eee = enetc_ethtool_op_set_eee,
 	.get_pauseparam = enetc_get_pauseparam,
 	.set_pauseparam = enetc_set_pauseparam,
 	.get_mm = enetc_get_mm,
@@ -2659,38 +1222,10 @@ static const struct ethtool_ops enetc_pf_ethtool_ops = {
 	.get_mm_stats = enetc_get_mm_stats,
 };
 
-static const struct ethtool_ops enetc_ppm_ethtool_ops = {
-	.supported_coalesce_params = ETHTOOL_COALESCE_USECS |
-				     ETHTOOL_COALESCE_MAX_FRAMES |
-				     ETHTOOL_COALESCE_USE_ADAPTIVE_RX,
-	.supported_ring_params = ETHTOOL_RING_USE_RX_BUF_LEN,
-	.get_regs_len = enetc_ppm_get_reglen,
-	.get_regs = enetc_ppm_get_regs,
-	.get_sset_count = enetc_ppm_get_sset_count,
-	.get_strings = enetc_ppm_get_strings,
-	.get_ethtool_stats = enetc_ppm_get_ethtool_stats,
-	.get_eth_mac_stats = enetc_ppm_get_eth_mac_stats,
-	.get_rxnfc = enetc_ppm_get_rxnfc,
-	.get_rxfh_key_size = enetc_get_rxfh_key_size,
-	.get_rxfh_indir_size = enetc_get_rxfh_indir_size,
-	.get_rxfh = enetc_get_rxfh,
-	.set_rxfh = enetc_set_rxfh,
-	.get_ringparam = enetc_get_ringparam,
-	.set_ringparam = enetc_set_ringparam,
-	.get_coalesce = enetc_get_coalesce,
-	.set_coalesce = enetc_set_coalesce,
-	.get_link_ksettings = enetc_get_link_ksettings,
-	.set_link_ksettings = enetc_set_link_ksettings,
-	.get_link = ethtool_op_get_link,
-	.get_wol = enetc_get_wol,
-	.set_wol = enetc_set_wol,
-};
-
 static const struct ethtool_ops enetc_vf_ethtool_ops = {
 	.supported_coalesce_params = ETHTOOL_COALESCE_USECS |
 				     ETHTOOL_COALESCE_MAX_FRAMES |
 				     ETHTOOL_COALESCE_USE_ADAPTIVE_RX,
-	.supported_ring_params = ETHTOOL_RING_USE_RX_BUF_LEN,
 	.get_regs_len = enetc_get_reglen,
 	.get_regs = enetc_get_regs,
 	.get_sset_count = enetc_get_sset_count,
@@ -2701,9 +1236,7 @@ static const struct ethtool_ops enetc_vf_ethtool_ops = {
 	.get_rxfh_indir_size = enetc_get_rxfh_indir_size,
 	.get_rxfh = enetc_get_rxfh,
 	.set_rxfh = enetc_set_rxfh,
-	.get_channels = enetc_get_channels,
 	.get_ringparam = enetc_get_ringparam,
-	.set_ringparam = enetc_set_ringparam,
 	.get_coalesce = enetc_get_coalesce,
 	.set_coalesce = enetc_set_coalesce,
 	.get_link = ethtool_op_get_link,
@@ -2714,13 +1247,9 @@ void enetc_set_ethtool_ops(struct net_device *ndev)
 {
 	struct enetc_ndev_priv *priv = netdev_priv(ndev);
 
-	if (enetc_si_is_pf(priv->si)) {
-		if ((priv->si->hw_features & ENETC_SI_F_PPM))
-			ndev->ethtool_ops = &enetc_ppm_ethtool_ops;
-		else
-			ndev->ethtool_ops = &enetc_pf_ethtool_ops;
-	} else {
+	if (enetc_si_is_pf(priv->si))
+		ndev->ethtool_ops = &enetc_pf_ethtool_ops;
+	else
 		ndev->ethtool_ops = &enetc_vf_ethtool_ops;
-	}
 }
 EXPORT_SYMBOL_GPL(enetc_set_ethtool_ops);

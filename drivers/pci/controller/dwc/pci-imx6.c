@@ -33,8 +33,6 @@
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 
-#include "../../pci.h"
-#include "../pci-host-common.h"
 #include "pcie-designware.h"
 
 #define IMX8MQ_GPR_PCIE_REF_USE_PAD		BIT(9)
@@ -42,19 +40,15 @@
 #define IMX8MQ_GPR_PCIE_CLK_REQ_OVERRIDE	BIT(11)
 #define IMX8MQ_GPR_PCIE_VREG_BYPASS		BIT(12)
 #define IMX8MQ_GPR12_PCIE2_CTRL_DEVICE_TYPE	GENMASK(11, 8)
+#define IMX8MQ_PCIE2_BASE_ADDR			0x33c00000
 
 #define IMX95_PCIE_PHY_GEN_CTRL			0x0
 #define IMX95_PCIE_REF_USE_PAD			BIT(17)
-
-#define IMX95_PCIE_PHY_MPLLA_CTRL		0x10
-#define IMX95_PCIE_PHY_MPLL_STATE		BIT(30)
 
 #define IMX95_PCIE_SS_RW_REG_0			0xf0
 #define IMX95_PCIE_REF_CLKEN			BIT(23)
 #define IMX95_PCIE_PHY_CR_PARA_SEL		BIT(9)
 #define IMX95_PCIE_SS_RW_REG_1			0xf4
-#define IMX95_PCIE_CLKREQ_OVERRIDE_EN		BIT(8)
-#define IMX95_PCIE_CLKREQ_OVERRIDE_VAL		BIT(9)
 #define IMX95_PCIE_SYS_AUX_PWR_DET		BIT(31)
 
 #define IMX95_PE0_GEN_CTRL_1			0x1050
@@ -62,33 +56,6 @@
 
 #define IMX95_PE0_GEN_CTRL_3			0x1058
 #define IMX95_PCIE_LTSSM_EN			BIT(0)
-
-#define IMX95_PE0_LUT_ACSCTRL			0x1008
-#define IMX95_PEO_LUT_RWA			BIT(16)
-#define IMX95_PE0_LUT_ENLOC			GENMASK(4, 0)
-
-#define IMX95_PE0_LUT_DATA1			0x100c
-#define IMX95_PE0_LUT_VLD			BIT(31)
-#define IMX95_PE0_LUT_DAC_ID			GENMASK(10, 8)
-#define IMX95_PE0_LUT_STREAM_ID			GENMASK(5, 0)
-
-#define IMX95_PE0_LUT_DATA2			0x1010
-#define IMX95_PE0_LUT_REQID			GENMASK(31, 16)
-#define IMX95_PE0_LUT_MASK			GENMASK(15, 0)
-
-#define IMX95_SID_MASK				GENMASK(5, 0)
-#define IMX95_MAX_LUT				32
-
-#define IMX95_LINK_INT_CTRL_STS			0x1040
-#define IMX95_LINK_DOWN_INT_STS			BIT(11)
-#define IMX95_LINK_DOWN_INT_EN			BIT(10)
-#define IMX95_LINK_UP_INT_STS			BIT(9)
-#define IMX95_LINK_UP_INT_EN			BIT(8)
-
-#define IMX95_PE0_INT_STS			0x10e8
-
-#define IMX95_PCIE_RST_CTRL			0x3010
-#define IMX95_PCIE_COLD_RST			BIT(0)
 
 #define to_imx_pcie(x)	dev_get_drvdata((x)->dev)
 
@@ -102,10 +69,6 @@ enum imx_pcie_variants {
 	IMX8MP,
 	IMX8Q,
 	IMX95,
-	IMX6Q_EP,
-	IMX6SX_EP,
-	IMX6QP_EP,
-	IMX7D_EP,
 	IMX8MQ_EP,
 	IMX8MM_EP,
 	IMX8MP_EP,
@@ -114,7 +77,7 @@ enum imx_pcie_variants {
 };
 
 #define IMX_PCIE_FLAG_IMX_PHY			BIT(0)
-#define IMX_PCIE_FLAG_SPEED_CHANGE_WORKAROUND	BIT(1)
+#define IMX_PCIE_FLAG_IMX_SPEED_CHANGE		BIT(1)
 #define IMX_PCIE_FLAG_SUPPORTS_SUSPEND		BIT(2)
 #define IMX_PCIE_FLAG_HAS_PHYDRV		BIT(3)
 #define IMX_PCIE_FLAG_HAS_APP_RESET		BIT(4)
@@ -127,16 +90,13 @@ enum imx_pcie_variants {
  * workaround suspend resume on some devices which are affected by this errata.
  */
 #define IMX_PCIE_FLAG_BROKEN_SUSPEND		BIT(9)
-#define IMX_PCIE_FLAG_MONITOR_DEV		BIT(10)
-#define IMX_PCIE_FLAG_LINK_NOTIFY		BIT(11)
 
 #define imx_check_flag(pci, val)	(pci->drvdata->flags & val)
 
+#define IMX_PCIE_MAX_CLKS	6
 #define IMX_PCIE_MAX_INSTANCES	2
 
 struct imx_pcie;
-static int imx_pcie_reset_root_port(struct pci_host_bridge *bridge,
-		struct pci_dev *pdev);
 
 struct imx_pcie_drvdata {
 	enum imx_pcie_variants variant;
@@ -144,6 +104,8 @@ struct imx_pcie_drvdata {
 	u32 flags;
 	int dbi_length;
 	const char *gpr;
+	const char * const *clk_names;
+	const u32 clks_cnt;
 	const u32 ltssm_off;
 	const u32 ltssm_mask;
 	const u32 mode_off[IMX_PCIE_MAX_INSTANCES];
@@ -152,49 +114,34 @@ struct imx_pcie_drvdata {
 	int (*init_phy)(struct imx_pcie *pcie);
 	int (*enable_ref_clk)(struct imx_pcie *pcie, bool enable);
 	int (*core_reset)(struct imx_pcie *pcie, bool assert);
-	void (*post_config)(struct imx_pcie *pcie);
-	const struct dw_pcie_host_ops *ops;
-};
-
-struct imx_lut_data {
-	u32 data1;
-	u32 data2;
 };
 
 struct imx_pcie {
 	struct dw_pcie		*pci;
 	struct gpio_desc	*reset_gpiod;
-	int			host_wake_irq;
 	bool			link_is_up;
-	bool			enable_ext_refclk;
-	bool			pll_locked;
-	bool			supports_clkreq;
-	struct clk_bulk_data	*clks;
-	int			num_clks;
+	struct clk_bulk_data	clks[IMX_PCIE_MAX_CLKS];
 	struct regmap		*iomuxc_gpr;
 	u16			msi_ctrl;
 	u32			controller_id;
 	struct reset_control	*pciephy_reset;
 	struct reset_control	*apps_reset;
-	u32			link_status;
+	struct reset_control	*turnoff_reset;
 	u32			tx_deemph_gen1;
 	u32			tx_deemph_gen2_3p5db;
 	u32			tx_deemph_gen2_6db;
 	u32			tx_swing_full;
 	u32			tx_swing_low;
+	struct regulator	*vpcie;
 	struct regulator	*vph;
 	void __iomem		*phy_base;
 
-	/* LUT data for pcie */
-	struct imx_lut_data	luts[IMX95_MAX_LUT];
 	/* power domain for pcie */
 	struct device		*pd_pcie;
 	/* power domain for pcie phy */
 	struct device		*pd_pcie_phy;
 	struct phy		*phy;
 	const struct imx_pcie_drvdata *drvdata;
-
-	struct mutex		lock;
 };
 
 /* Parameters for the waiting for PCIe PHY PLL to lock on i.MX7 */
@@ -280,94 +227,15 @@ static int imx95_pcie_init_phy(struct imx_pcie *imx_pcie)
 			IMX95_PCIE_PHY_CR_PARA_SEL,
 			IMX95_PCIE_PHY_CR_PARA_SEL);
 
-	if (imx_pcie->enable_ext_refclk) {
-		/* External clock is used as reference clock */
-		regmap_update_bits(imx_pcie->iomuxc_gpr,
-				   IMX95_PCIE_PHY_GEN_CTRL,
-				   IMX95_PCIE_REF_USE_PAD,
-				   IMX95_PCIE_REF_USE_PAD);
-		regmap_update_bits(imx_pcie->iomuxc_gpr,
-				   IMX95_PCIE_SS_RW_REG_0,
-				   IMX95_PCIE_REF_CLKEN, 0);
-	} else {
-		regmap_update_bits(imx_pcie->iomuxc_gpr,
-				   IMX95_PCIE_PHY_GEN_CTRL,
-				   IMX95_PCIE_REF_USE_PAD, 0);
-		regmap_update_bits(imx_pcie->iomuxc_gpr,
-				   IMX95_PCIE_SS_RW_REG_0,
-				   IMX95_PCIE_REF_CLKEN,
-				   IMX95_PCIE_REF_CLKEN);
-	}
+	regmap_update_bits(imx_pcie->iomuxc_gpr,
+			   IMX95_PCIE_PHY_GEN_CTRL,
+			   IMX95_PCIE_REF_USE_PAD, 0);
+	regmap_update_bits(imx_pcie->iomuxc_gpr,
+			   IMX95_PCIE_SS_RW_REG_0,
+			   IMX95_PCIE_REF_CLKEN,
+			   IMX95_PCIE_REF_CLKEN);
 
-	/* Force CLKREQ# low by override */
-	if (imx_pcie->supports_clkreq == false)
-		regmap_update_bits(imx_pcie->iomuxc_gpr,
-				   IMX95_PCIE_SS_RW_REG_1,
-				   IMX95_PCIE_CLKREQ_OVERRIDE_EN |
-				   IMX95_PCIE_CLKREQ_OVERRIDE_VAL,
-				   IMX95_PCIE_CLKREQ_OVERRIDE_EN |
-				   IMX95_PCIE_CLKREQ_OVERRIDE_VAL);
 	return 0;
-}
-
-static int imx_pcie_config_lut(struct imx_pcie *imx_pcie, u16 reqid, u8 sid)
-{
-	struct dw_pcie *pci = imx_pcie->pci;
-	struct device *dev = pci->dev;
-	u32 data1, data2;
-	int i;
-
-	if (sid >= 64) {
-		dev_err(dev, "Invalid SID for index %d\n", sid);
-		return -EINVAL;
-	}
-
-	guard(mutex)(&imx_pcie->lock);
-
-	for (i = 0; i < IMX95_MAX_LUT; i++) {
-		regmap_write(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_ACSCTRL, IMX95_PEO_LUT_RWA | i);
-
-		regmap_read(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_DATA1, &data1);
-		if (data1 & IMX95_PE0_LUT_VLD)
-			continue;
-
-		data1 = FIELD_PREP(IMX95_PE0_LUT_DAC_ID, 0);
-		data1 |= FIELD_PREP(IMX95_PE0_LUT_STREAM_ID, sid);
-		data1 |= IMX95_PE0_LUT_VLD;
-
-		regmap_write(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_DATA1, data1);
-
-		data2 = 0xffff;
-		data2 |= FIELD_PREP(IMX95_PE0_LUT_REQID, reqid);
-
-		regmap_write(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_DATA2, data2);
-
-		regmap_write(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_ACSCTRL, i);
-
-		return 0;
-	}
-
-	dev_err(dev, "All lut already used\n");
-	return -EINVAL;
-}
-
-static void imx_pcie_remove_lut(struct imx_pcie *imx_pcie, u16 reqid)
-{
-	u32 data2 = 0;
-	int i;
-
-	guard(mutex)(&imx_pcie->lock);
-
-	for (i = 0; i < IMX95_MAX_LUT; i++) {
-		regmap_write(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_ACSCTRL, IMX95_PEO_LUT_RWA | i);
-
-		regmap_read(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_DATA2, &data2);
-		if (FIELD_GET(IMX95_PE0_LUT_REQID, data2) == reqid) {
-			regmap_write(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_DATA1, 0);
-			regmap_write(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_DATA2, 0);
-			regmap_write(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_ACSCTRL, i);
-		}
-	}
 }
 
 static void imx_pcie_configure_type(struct imx_pcie *imx_pcie)
@@ -596,39 +464,19 @@ static void imx7d_pcie_wait_for_phy_pll_lock(struct imx_pcie *imx_pcie)
 		dev_err(dev, "PCIe PLL lock timeout\n");
 }
 
-static int imx95_pcie_wait_for_phy_pll_lock(struct imx_pcie *imx_pcie)
-{
-	u32 val;
-	struct device *dev = imx_pcie->pci->dev;
-
-	if (regmap_read_poll_timeout(imx_pcie->iomuxc_gpr,
-				     IMX95_PCIE_PHY_MPLLA_CTRL, val,
-				     val & IMX95_PCIE_PHY_MPLL_STATE,
-				     PHY_PLL_LOCK_WAIT_USLEEP_MAX,
-				     PHY_PLL_LOCK_WAIT_TIMEOUT)) {
-		dev_err(dev, "PCIe PLL lock timeout\n");
-		imx_pcie->pll_locked = false;
-		return -ETIMEDOUT;
-	}
-
-	imx_pcie->pll_locked = true;
-	return 0;
-}
-
 static int imx_setup_phy_mpll(struct imx_pcie *imx_pcie)
 {
 	unsigned long phy_rate = 0;
 	int mult, div;
 	u16 val;
 	int i;
-	struct clk_bulk_data *clks = imx_pcie->clks;
 
 	if (!(imx_pcie->drvdata->flags & IMX_PCIE_FLAG_IMX_PHY))
 		return 0;
 
-	for (i = 0; i < imx_pcie->num_clks; i++)
-		if (strncmp(clks[i].id, "pcie_phy", 8) == 0)
-			phy_rate = clk_get_rate(clks[i].clk);
+	for (i = 0; i < imx_pcie->drvdata->clks_cnt; i++)
+		if (strncmp(imx_pcie->clks[i].id, "pcie_phy", 8) == 0)
+			phy_rate = clk_get_rate(imx_pcie->clks[i].clk);
 
 	switch (phy_rate) {
 	case 125000000:
@@ -764,14 +612,6 @@ static int imx_pcie_attach_pd(struct device *dev)
 	return 0;
 }
 
-static int imx6sx_pcie_enable_ref_clk(struct imx_pcie *imx_pcie, bool enable)
-{
-	regmap_update_bits(imx_pcie->iomuxc_gpr, IOMUXC_GPR12,
-			   IMX6SX_GPR12_PCIE_TEST_POWERDOWN,
-			   enable ? 0 : IMX6SX_GPR12_PCIE_TEST_POWERDOWN);
-	return 0;
-}
-
 static int imx6q_pcie_enable_ref_clk(struct imx_pcie *imx_pcie, bool enable)
 {
 	if (enable) {
@@ -820,7 +660,7 @@ static int imx_pcie_clk_enable(struct imx_pcie *imx_pcie)
 	struct device *dev = pci->dev;
 	int ret;
 
-	ret = clk_bulk_prepare_enable(imx_pcie->num_clks, imx_pcie->clks);
+	ret = clk_bulk_prepare_enable(imx_pcie->drvdata->clks_cnt, imx_pcie->clks);
 	if (ret)
 		return ret;
 
@@ -837,7 +677,7 @@ static int imx_pcie_clk_enable(struct imx_pcie *imx_pcie)
 	return 0;
 
 err_ref_clk:
-	clk_bulk_disable_unprepare(imx_pcie->num_clks, imx_pcie->clks);
+	clk_bulk_disable_unprepare(imx_pcie->drvdata->clks_cnt, imx_pcie->clks);
 
 	return ret;
 }
@@ -846,7 +686,7 @@ static void imx_pcie_clk_disable(struct imx_pcie *imx_pcie)
 {
 	if (imx_pcie->drvdata->enable_ref_clk)
 		imx_pcie->drvdata->enable_ref_clk(imx_pcie, false);
-	clk_bulk_disable_unprepare(imx_pcie->num_clks, imx_pcie->clks);
+	clk_bulk_disable_unprepare(imx_pcie->drvdata->clks_cnt, imx_pcie->clks);
 }
 
 static int imx6sx_pcie_core_reset(struct imx_pcie *imx_pcie, bool assert)
@@ -854,6 +694,9 @@ static int imx6sx_pcie_core_reset(struct imx_pcie *imx_pcie, bool assert)
 	if (assert)
 		regmap_set_bits(imx_pcie->iomuxc_gpr, IOMUXC_GPR12,
 				IMX6SX_GPR12_PCIE_TEST_POWERDOWN);
+	else
+		regmap_clear_bits(imx_pcie->iomuxc_gpr, IOMUXC_GPR12,
+				  IMX6SX_GPR12_PCIE_TEST_POWERDOWN);
 
 	/* Force PCIe PHY reset */
 	regmap_update_bits(imx_pcie->iomuxc_gpr, IOMUXC_GPR5, IMX6SX_GPR5_PCIE_BTNRST_RESET,
@@ -928,45 +771,6 @@ static int imx7d_pcie_core_reset(struct imx_pcie *imx_pcie, bool assert)
 	return 0;
 }
 
-static int imx95_pcie_core_reset(struct imx_pcie *imx_pcie, bool assert)
-{
-	u32 val;
-
-	if (assert) {
-		/*
-		 * From i.MX95 PCIe PHY perspective, the COLD reset toggle
-		 * should be complete after power-up by the following sequence.
-		 *                 > 10us(at power-up)
-		 *                 > 10ns(warm reset)
-		 *               |<------------>|
-		 *                ______________
-		 * phy_reset ____/              \________________
-		 *                                   ____________
-		 * ref_clk_en_______________________/
-		 * Toggle COLD reset aligned with this sequence for i.MX95 PCIe.
-		 */
-		regmap_update_bits(imx_pcie->iomuxc_gpr, IMX95_PCIE_RST_CTRL,
-				   IMX95_PCIE_COLD_RST, IMX95_PCIE_COLD_RST);
-		/*
-		 * Make sure the write to IMX95_PCIE_RST_CTRL is flushed to the
-		 * hardware by doing a read. Otherwise, there is no guarantee
-		 * that the write has reached the hardware before udelay().
-		 */
-		regmap_read_bypassed(imx_pcie->iomuxc_gpr, IMX95_PCIE_RST_CTRL,
-				     &val);
-		udelay(15);
-		regmap_clear_bits(imx_pcie->iomuxc_gpr, IMX95_PCIE_RST_CTRL,
-				  IMX95_PCIE_COLD_RST);
-		regmap_read_bypassed(imx_pcie->iomuxc_gpr, IMX95_PCIE_RST_CTRL,
-				     &val);
-		udelay(10);
-	} else {
-		return imx95_pcie_wait_for_phy_pll_lock(imx_pcie);
-	}
-
-	return 0;
-}
-
 static void imx_pcie_assert_core_reset(struct imx_pcie *imx_pcie)
 {
 	reset_control_assert(imx_pcie->pciephy_reset);
@@ -980,12 +784,10 @@ static void imx_pcie_assert_core_reset(struct imx_pcie *imx_pcie)
 
 static int imx_pcie_deassert_core_reset(struct imx_pcie *imx_pcie)
 {
-	int ret = 0;
-
 	reset_control_deassert(imx_pcie->pciephy_reset);
 
 	if (imx_pcie->drvdata->core_reset)
-		ret = imx_pcie->drvdata->core_reset(imx_pcie, false);
+		imx_pcie->drvdata->core_reset(imx_pcie, false);
 
 	/* Some boards don't have PCIe reset GPIO. */
 	if (imx_pcie->reset_gpiod) {
@@ -995,7 +797,7 @@ static int imx_pcie_deassert_core_reset(struct imx_pcie *imx_pcie)
 		msleep(100);
 	}
 
-	return ret;
+	return 0;
 }
 
 static int imx_pcie_wait_for_speed_change(struct imx_pcie *imx_pcie)
@@ -1046,40 +848,25 @@ static void imx_pcie_ltssm_disable(struct device *dev)
 	reset_control_assert(imx_pcie->apps_reset);
 }
 
-static void imx_pcie_linkcap_update(struct dw_pcie *pci, u32 new)
-{
-	u32 val;
-	u8 offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
-
-	val = dw_pcie_readl_dbi(pci, offset + PCI_EXP_LNKCAP);
-	dw_pcie_dbi_ro_wr_en(pci);
-	val &= ~PCI_EXP_LNKCAP_SLS;
-	val |= new;
-	dw_pcie_writel_dbi(pci, offset + PCI_EXP_LNKCAP, val);
-	dw_pcie_dbi_ro_wr_dis(pci);
-}
-
 static int imx_pcie_start_link(struct dw_pcie *pci)
 {
 	struct imx_pcie *imx_pcie = to_imx_pcie(pci);
 	struct device *dev = pci->dev;
 	u8 offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
-	u32 tmp, link_cap;
+	u32 tmp;
 	int ret;
-
-	if (!(imx_pcie->drvdata->flags &
-	    IMX_PCIE_FLAG_SPEED_CHANGE_WORKAROUND)) {
-		imx_pcie_ltssm_enable(dev);
-		return 0;
-	}
 
 	/*
 	 * Force Gen1 operation when starting the link.  In case the link is
 	 * started in Gen2 mode, there is a possibility the devices on the
 	 * bus will not be detected at all.  This happens with PCIe switches.
 	 */
-	link_cap = dw_pcie_readl_dbi(pci, offset + PCI_EXP_LNKCAP);
-	imx_pcie_linkcap_update(pci, PCI_EXP_LNKCAP_SLS_2_5GB);
+	dw_pcie_dbi_ro_wr_en(pci);
+	tmp = dw_pcie_readl_dbi(pci, offset + PCI_EXP_LNKCAP);
+	tmp &= ~PCI_EXP_LNKCAP_SLS;
+	tmp |= PCI_EXP_LNKCAP_SLS_2_5GB;
+	dw_pcie_writel_dbi(pci, offset + PCI_EXP_LNKCAP, tmp);
+	dw_pcie_dbi_ro_wr_dis(pci);
 
 	/* Start LTSSM. */
 	imx_pcie_ltssm_enable(dev);
@@ -1090,21 +877,37 @@ static int imx_pcie_start_link(struct dw_pcie *pci)
 
 	if (pci->max_link_speed > 1) {
 		/* Allow faster modes after the link is up */
-		imx_pcie_linkcap_update(pci, pci->max_link_speed);
+		dw_pcie_dbi_ro_wr_en(pci);
+		tmp = dw_pcie_readl_dbi(pci, offset + PCI_EXP_LNKCAP);
+		tmp &= ~PCI_EXP_LNKCAP_SLS;
+		tmp |= pci->max_link_speed;
+		dw_pcie_writel_dbi(pci, offset + PCI_EXP_LNKCAP, tmp);
+
 		/*
 		 * Start Directed Speed Change so the best possible
 		 * speed both link partners support can be negotiated.
 		 */
-		dw_pcie_dbi_ro_wr_en(pci);
 		tmp = dw_pcie_readl_dbi(pci, PCIE_LINK_WIDTH_SPEED_CONTROL);
 		tmp |= PORT_LOGIC_SPEED_CHANGE;
 		dw_pcie_writel_dbi(pci, PCIE_LINK_WIDTH_SPEED_CONTROL, tmp);
 		dw_pcie_dbi_ro_wr_dis(pci);
 
-		ret = imx_pcie_wait_for_speed_change(imx_pcie);
-		if (ret) {
-			dev_err(dev, "Failed to bring link up!\n");
-			goto err_reset_phy;
+		if (imx_pcie->drvdata->flags &
+		    IMX_PCIE_FLAG_IMX_SPEED_CHANGE) {
+			/*
+			 * On i.MX7, DIRECT_SPEED_CHANGE behaves differently
+			 * from i.MX6 family when no link speed transition
+			 * occurs and we go Gen1 -> yep, Gen1. The difference
+			 * is that, in such case, it will not be cleared by HW
+			 * which will cause the following code to report false
+			 * failure.
+			 */
+
+			ret = imx_pcie_wait_for_speed_change(imx_pcie);
+			if (ret) {
+				dev_err(dev, "Failed to bring link up!\n");
+				goto err_reset_phy;
+			}
 		}
 
 		/* Make sure link training is finished as well! */
@@ -1125,7 +928,6 @@ err_reset_phy:
 	dev_dbg(dev, "PHY DEBUG_R0=0x%08x DEBUG_R1=0x%08x\n",
 		dw_pcie_readl_dbi(pci, PCIE_PORT_DEBUG0),
 		dw_pcie_readl_dbi(pci, PCIE_PORT_DEBUG1));
-	imx_pcie_linkcap_update(pci, link_cap);
 	imx_pcie_reset_phy(imx_pcie);
 	return 0;
 }
@@ -1138,35 +940,21 @@ static void imx_pcie_stop_link(struct dw_pcie *pci)
 	imx_pcie_ltssm_disable(dev);
 }
 
-static void imx95_pcie_post_config(struct imx_pcie *imx_pcie)
-{
-	u32 val;
-	struct dw_pcie *pci = imx_pcie->pci;
-
-	/*
-	 * Workaround for ERR051586: Compliance with 8GT/s Receiver
-	 * Impedance ECN
-	 *
-	 * The default value of GEN3_RELATED_OFF[GEN3_ZRXDC_NONCOMPL] is
-	 * 1 which makes receiver non-compliant with the ZRX-DC
-	 * parameter for 2.5 GT/s when operating at 8 GT/s or higher. It
-	 * causes unnecessary timeout in L1.
-	 *
-	 * Workaround: Program GEN3_RELATED_OFF[GEN3_ZRXDC_NONCOMPL] to 0.
-	 */
-	dw_pcie_dbi_ro_wr_en(pci);
-	val = dw_pcie_readl_dbi(pci, GEN3_RELATED_OFF);
-	val &= ~GEN3_RELATED_OFF_GEN3_ZRXDC_NONCOMPL;
-	dw_pcie_writel_dbi(pci, GEN3_RELATED_OFF, val);
-	dw_pcie_dbi_ro_wr_dis(pci);
-}
-
 static int imx_pcie_host_init(struct dw_pcie_rp *pp)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
 	struct device *dev = pci->dev;
 	struct imx_pcie *imx_pcie = to_imx_pcie(pci);
 	int ret;
+
+	if (imx_pcie->vpcie) {
+		ret = regulator_enable(imx_pcie->vpcie);
+		if (ret) {
+			dev_err(dev, "failed to enable vpcie regulator: %d\n",
+				ret);
+			return ret;
+		}
+	}
 
 	imx_pcie_assert_core_reset(imx_pcie);
 
@@ -1178,7 +966,7 @@ static int imx_pcie_host_init(struct dw_pcie_rp *pp)
 	ret = imx_pcie_clk_enable(imx_pcie);
 	if (ret) {
 		dev_err(dev, "unable to enable pcie clocks: %d\n", ret);
-		return ret;
+		goto err_reg_disable;
 	}
 
 	if (imx_pcie->phy) {
@@ -1214,13 +1002,6 @@ static int imx_pcie_host_init(struct dw_pcie_rp *pp)
 
 	imx_setup_phy_mpll(imx_pcie);
 
-	if (imx_pcie->drvdata->post_config)
-		imx_pcie->drvdata->post_config(imx_pcie);
-
-	/* Only assign the reset_root_port callback when bridge is present */
-	if (pp->bridge)
-		pp->bridge->reset_root_port = &imx_pcie_reset_root_port;
-
 	return 0;
 
 err_phy_off:
@@ -1229,6 +1010,9 @@ err_phy_exit:
 	phy_exit(imx_pcie->phy);
 err_clk_disable:
 	imx_pcie_clk_disable(imx_pcie);
+err_reg_disable:
+	if (imx_pcie->vpcie)
+		regulator_disable(imx_pcie->vpcie);
 	return ret;
 }
 
@@ -1243,25 +1027,19 @@ static void imx_pcie_host_exit(struct dw_pcie_rp *pp)
 		phy_exit(imx_pcie->phy);
 	}
 	imx_pcie_clk_disable(imx_pcie);
+
+	if (imx_pcie->vpcie)
+		regulator_disable(imx_pcie->vpcie);
 }
 
 static u64 imx_pcie_cpu_addr_fixup(struct dw_pcie *pcie, u64 cpu_addr)
 {
 	struct imx_pcie *imx_pcie = to_imx_pcie(pcie);
-	struct dw_pcie_ep *ep = &pcie->ep;
 	struct dw_pcie_rp *pp = &pcie->pp;
 	struct resource_entry *entry;
 
 	if (!(imx_pcie->drvdata->flags & IMX_PCIE_FLAG_CPU_ADDR_FIXUP))
 		return cpu_addr;
-
-	/* TODO Temp method to support i.MX8Q PCIe EP mode */
-	if (imx_pcie->drvdata->mode == DW_PCIE_EP_TYPE) {
-		if (ep->phys_base == 0x60000000)
-			return (cpu_addr - 0x20000000); /* PCIEA */
-		else
-			return (cpu_addr + 0x10000000); /* PCIEB */
-	}
 
 	entry = resource_list_first_type(&pp->bridge->windows, IORESOURCE_MEM);
 	if (!entry)
@@ -1270,30 +1048,7 @@ static u64 imx_pcie_cpu_addr_fixup(struct dw_pcie *pcie, u64 cpu_addr)
 	return cpu_addr - entry->offset;
 }
 
-/*
- * Old dwc iATU ctrl2 bit 22 (PCIE_ATU_INHIBIT_PAYLOAD) are reserved. So can't
- * send out MSG without data by dummy MMIO write. Without
- * PCIE_ATU_INHIBIT_PAYLOAD, MSGD will be sent out. So have to keep old method
- * to send PME_TURN_OFF MSG.
- */
-static void imx_pcie_pm_turn_off(struct dw_pcie_rp *pp)
-{
-	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
-	struct imx_pcie *imx_pcie = to_imx_pcie(pci);
-
-	regmap_set_bits(imx_pcie->iomuxc_gpr, IOMUXC_GPR12, IMX6SX_GPR12_PCIE_PM_TURN_OFF);
-	regmap_clear_bits(imx_pcie->iomuxc_gpr, IOMUXC_GPR12, IMX6SX_GPR12_PCIE_PM_TURN_OFF);
-
-	usleep_range(PCIE_PME_TO_L2_TIMEOUT_US/10, PCIE_PME_TO_L2_TIMEOUT_US);
-}
-
 static const struct dw_pcie_host_ops imx_pcie_host_ops = {
-	.init = imx_pcie_host_init,
-	.deinit = imx_pcie_host_exit,
-	.pme_turn_off = imx_pcie_pm_turn_off,
-};
-
-static const struct dw_pcie_host_ops imx_pcie_host_dw_pme_ops = {
 	.init = imx_pcie_host_init,
 	.deinit = imx_pcie_host_exit,
 };
@@ -1333,27 +1088,6 @@ static int imx_pcie_ep_raise_irq(struct dw_pcie_ep *ep, u8 func_no,
 	return 0;
 }
 
-static const struct pci_epc_features imx6q_pcie_epc_features = {
-	.linkup_notifier = false,
-	.msi_capable = true,
-	.msix_capable = false,
-	.bar[BAR_1] = { .type = BAR_RESERVED, },
-	.bar[BAR_3] = { .type = BAR_RESERVED, },
-	.bar[BAR_4] = { .type = BAR_RESERVED, },
-	.bar[BAR_5] = { .type = BAR_RESERVED, },
-	.align = SZ_64K,
-};
-
-static const struct pci_epc_features imx8mq_pcie_epc_features = {
-	.linkup_notifier = false,
-	.msi_capable = true,
-	.msix_capable = false,
-	.bar[BAR_1] = { .type = BAR_RESERVED, },
-	.bar[BAR_3] = { .type = BAR_RESERVED, },
-	.bar[BAR_5] = { .type = BAR_RESERVED, },
-	.align = SZ_64K,
-};
-
 static const struct pci_epc_features imx8m_pcie_epc_features = {
 	.linkup_notifier = false,
 	.msi_capable = true,
@@ -1372,7 +1106,7 @@ static const struct pci_epc_features imx8q_pcie_epc_features = {
 	.bar[BAR_1] = { .type = BAR_RESERVED, },
 	.bar[BAR_3] = { .type = BAR_RESERVED, },
 	.bar[BAR_5] = { .type = BAR_RESERVED, },
-	.align = SZ_4K,
+	.align = SZ_64K,
 };
 
 /*
@@ -1411,19 +1145,35 @@ static int imx_add_pcie_ep(struct imx_pcie *imx_pcie,
 			   struct platform_device *pdev)
 {
 	int ret;
+	unsigned int pcie_dbi2_offset;
 	struct dw_pcie_ep *ep;
 	struct dw_pcie *pci = imx_pcie->pci;
 	struct dw_pcie_rp *pp = &pci->pp;
 	struct device *dev = pci->dev;
 
 	imx_pcie_host_init(pp);
-
-	/* Make sure that PCIe LTSSM is cleared */
-	imx_pcie_ltssm_disable(dev);
-
 	ep = &pci->ep;
 	ep->ops = &pcie_ep_ops;
 
+	switch (imx_pcie->drvdata->variant) {
+	case IMX8MQ_EP:
+	case IMX8MM_EP:
+	case IMX8MP_EP:
+		pcie_dbi2_offset = SZ_1M;
+		break;
+	default:
+		pcie_dbi2_offset = SZ_4K;
+		break;
+	}
+
+	pci->dbi_base2 = pci->dbi_base + pcie_dbi2_offset;
+
+	/*
+	 * FIXME: Ideally, dbi2 base address should come from DT. But since only IMX95 is defining
+	 * "dbi2" in DT, "dbi_base2" is set to NULL here for that platform alone so that the DWC
+	 * core code can fetch that from DT. But once all platform DTs were fixed, this and the
+	 * above "dbi_base2" setting should be removed.
+	 */
 	if (device_property_match_string(dev, "reg-names", "dbi2") >= 0)
 		pci->dbi_base2 = NULL;
 
@@ -1450,6 +1200,43 @@ static int imx_add_pcie_ep(struct imx_pcie *imx_pcie,
 	return 0;
 }
 
+static void imx_pcie_pm_turnoff(struct imx_pcie *imx_pcie)
+{
+	struct device *dev = imx_pcie->pci->dev;
+
+	/* Some variants have a turnoff reset in DT */
+	if (imx_pcie->turnoff_reset) {
+		reset_control_assert(imx_pcie->turnoff_reset);
+		reset_control_deassert(imx_pcie->turnoff_reset);
+		goto pm_turnoff_sleep;
+	}
+
+	/* Others poke directly at IOMUXC registers */
+	switch (imx_pcie->drvdata->variant) {
+	case IMX6SX:
+	case IMX6QP:
+		regmap_update_bits(imx_pcie->iomuxc_gpr, IOMUXC_GPR12,
+				IMX6SX_GPR12_PCIE_PM_TURN_OFF,
+				IMX6SX_GPR12_PCIE_PM_TURN_OFF);
+		regmap_update_bits(imx_pcie->iomuxc_gpr, IOMUXC_GPR12,
+				IMX6SX_GPR12_PCIE_PM_TURN_OFF, 0);
+		break;
+	default:
+		dev_err(dev, "PME_Turn_Off not implemented\n");
+		return;
+	}
+
+	/*
+	 * Components with an upstream port must respond to
+	 * PME_Turn_Off with PME_TO_Ack but we can't check.
+	 *
+	 * The standard recommends a 1-10ms timeout after which to
+	 * proceed anyway as if acks were received.
+	 */
+pm_turnoff_sleep:
+	usleep_range(1000, 10000);
+}
+
 static void imx_pcie_msi_save_restore(struct imx_pcie *imx_pcie, bool save)
 {
 	u8 offset;
@@ -1470,58 +1257,15 @@ static void imx_pcie_msi_save_restore(struct imx_pcie *imx_pcie, bool save)
 	}
 }
 
-static void imx_pcie_lut_save(struct imx_pcie *imx_pcie)
-{
-	int i;
-	u32 data1, data2;
-
-	for (i = 0; i < IMX95_MAX_LUT; i++) {
-		regmap_write(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_ACSCTRL,
-			     IMX95_PEO_LUT_RWA | i);
-		regmap_read(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_DATA1, &data1);
-		regmap_read(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_DATA2, &data2);
-		if (data1 & IMX95_PE0_LUT_VLD) {
-			imx_pcie->luts[i].data1 = data1;
-			imx_pcie->luts[i].data2 = data2;
-		} else {
-			imx_pcie->luts[i].data1 = 0;
-			imx_pcie->luts[i].data2 = 0;
-		}
-	}
-}
-
-static void imx_pcie_lut_restore(struct imx_pcie *imx_pcie)
-{
-	int i;
-
-	for (i = 0; i < IMX95_MAX_LUT; i++) {
-		if ((imx_pcie->luts[i].data1 & IMX95_PE0_LUT_VLD) == 0)
-			continue;
-
-		regmap_write(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_DATA1,
-			     imx_pcie->luts[i].data1);
-		regmap_write(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_DATA2,
-			     imx_pcie->luts[i].data2);
-		regmap_write(imx_pcie->iomuxc_gpr, IMX95_PE0_LUT_ACSCTRL, i);
-	}
-}
-
 static int imx_pcie_suspend_noirq(struct device *dev)
 {
 	struct imx_pcie *imx_pcie = dev_get_drvdata(dev);
-	struct dw_pcie *pci = imx_pcie->pci;
+	struct dw_pcie_rp *pp = &imx_pcie->pci->pp;
 
 	if (!(imx_pcie->drvdata->flags & IMX_PCIE_FLAG_SUPPORTS_SUSPEND))
 		return 0;
 
-	if (dw_pcie_link_up(pci))
-		imx_pcie->link_is_up = true;
-	if (imx_check_flag(imx_pcie, IMX_PCIE_FLAG_LINK_NOTIFY))
-		regmap_clear_bits(imx_pcie->iomuxc_gpr, IMX95_LINK_INT_CTRL_STS,
-				  IMX95_LINK_DOWN_INT_EN | IMX95_LINK_UP_INT_EN);
 	imx_pcie_msi_save_restore(imx_pcie, true);
-	if (imx_check_flag(imx_pcie, IMX_PCIE_FLAG_MONITOR_DEV))
-		imx_pcie_lut_save(imx_pcie);
 	if (imx_check_flag(imx_pcie, IMX_PCIE_FLAG_BROKEN_SUSPEND)) {
 		/*
 		 * The minimum for a workaround would be to set PERST# and to
@@ -1531,7 +1275,9 @@ static int imx_pcie_suspend_noirq(struct device *dev)
 		imx_pcie_assert_core_reset(imx_pcie);
 		imx_pcie->drvdata->enable_ref_clk(imx_pcie, false);
 	} else {
-		return dw_pcie_suspend_noirq(imx_pcie->pci);
+		imx_pcie_pm_turnoff(imx_pcie);
+		imx_pcie_stop_link(imx_pcie->pci);
+		imx_pcie_host_exit(pp);
 	}
 
 	return 0;
@@ -1541,7 +1287,7 @@ static int imx_pcie_resume_noirq(struct device *dev)
 {
 	int ret;
 	struct imx_pcie *imx_pcie = dev_get_drvdata(dev);
-	struct dw_pcie *pci = imx_pcie->pci;
+	struct dw_pcie_rp *pp = &imx_pcie->pci->pp;
 
 	if (!(imx_pcie->drvdata->flags & IMX_PCIE_FLAG_SUPPORTS_SUSPEND))
 		return 0;
@@ -1561,182 +1307,17 @@ static int imx_pcie_resume_noirq(struct device *dev)
 		ret = dw_pcie_setup_rc(&imx_pcie->pci->pp);
 		if (ret)
 			return ret;
+		imx_pcie_msi_save_restore(imx_pcie, false);
 	} else {
-		ret = dw_pcie_resume_noirq(imx_pcie->pci);
-		/*
-		 * PLL lock might be failed on i.MX95 and i.MX94 randomly in
-		 * corner case, re-initialized it to workaround this issue.
-		 */
-		if ((imx_pcie->drvdata->variant == IMX95) &&
-		    (imx_pcie->pll_locked == false)) {
-			imx_pcie->pci->suspended = true;
-			ret = dw_pcie_resume_noirq(imx_pcie->pci);
-		}
-		if (!dw_pcie_link_up(pci) && (ret == -ETIMEDOUT)) {
-			if (!imx_pcie->link_is_up) {
-				ret = 0;
-			} else {
-				dev_info(dev, "PCIe link is down\n");
-				imx_pcie->pci->suspended = true;
-				dw_pcie_stop_link(pci);
-				if (pci->pp.ops->deinit)
-					pci->pp.ops->deinit(&pci->pp);
-				ret = dw_pcie_resume_noirq(imx_pcie->pci);
-			}
-		}
+		ret = imx_pcie_host_init(pp);
 		if (ret)
 			return ret;
+		imx_pcie_msi_save_restore(imx_pcie, false);
+		dw_pcie_setup_rc(pp);
+
+		if (imx_pcie->link_is_up)
+			imx_pcie_start_link(imx_pcie->pci);
 	}
-	if (imx_check_flag(imx_pcie, IMX_PCIE_FLAG_MONITOR_DEV))
-		imx_pcie_lut_restore(imx_pcie);
-	imx_pcie_msi_save_restore(imx_pcie, false);
-	if (imx_check_flag(imx_pcie, IMX_PCIE_FLAG_LINK_NOTIFY))
-		regmap_set_bits(imx_pcie->iomuxc_gpr, IMX95_LINK_INT_CTRL_STS,
-				IMX95_LINK_DOWN_INT_EN | IMX95_LINK_UP_INT_EN);
-
-	return 0;
-}
-
-static int imx_pcie_reset_root_port(struct pci_host_bridge *bridge,
-			struct pci_dev *pdev)
-{
-	struct pci_bus *bus = bridge->bus;
-	struct dw_pcie_rp *pp = bus->sysdata;
-	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
-	struct imx_pcie *imx_pcie = to_imx_pcie(pci);
-	int ret;
-
-	imx_pcie_msi_save_restore(imx_pcie, true);
-	if (imx_check_flag(imx_pcie, IMX_PCIE_FLAG_MONITOR_DEV))
-		imx_pcie_lut_save(imx_pcie);
-	imx_pcie_stop_link(pci);
-	imx_pcie_host_exit(pp);
-
-	ret = imx_pcie_host_init(pp);
-	if (ret) {
-		dev_err(pci->dev, "Failed to re-init PCIe\n");
-		return ret;
-	}
-	ret = dw_pcie_setup_rc(pp);
-	if (ret)
-		goto err_host_deinit;
-
-	regmap_set_bits(imx_pcie->iomuxc_gpr, IMX95_LINK_INT_CTRL_STS,
-			IMX95_LINK_DOWN_INT_EN | IMX95_LINK_UP_INT_EN);
-
-	imx_pcie_start_link(pci);
-	ret = dw_pcie_wait_for_link(pci);
-	if (ret)
-		goto err_host_deinit;
-
-	if (imx_check_flag(imx_pcie, IMX_PCIE_FLAG_MONITOR_DEV))
-		imx_pcie_lut_restore(imx_pcie);
-	imx_pcie_msi_save_restore(imx_pcie, false);
-
-	dev_dbg(pci->dev, "Root port reset completed\n");
-	return 0;
-
-err_host_deinit:
-	imx_pcie_host_exit(pp);
-
-	return ret;
-}
-
-static bool imx_pcie_match_device(struct pci_bus *bus);
-
-static int imx_pcie_add_device(struct imx_pcie *imx_pcie, struct pci_dev *pdev)
-{
-	u32 sid_i = 0, sid_m = 0, rid = pci_dev_id(pdev);
-	struct device *dev = imx_pcie->pci->dev;
-	int err;
-
-	err = of_map_id(dev->of_node, rid, "iommu-map", "iommu-map-mask", NULL, &sid_i);
-	if (err)
-		return err;
-
-	err = of_map_id(dev->of_node, rid, "msi-map", "msi-map-mask", NULL, &sid_m);
-	if (err)
-		return err;
-
-	if (sid_i != rid && sid_m != rid)
-		if ((sid_i & IMX95_SID_MASK) != (sid_m & IMX95_SID_MASK)) {
-			dev_err(dev, "its and iommu stream id miss match, please check dts file\n");
-			return -EINVAL;
-		}
-
-	/* if iommu-map is not existed then use msi-map's stream id*/
-	if (sid_i == rid)
-		sid_i = sid_m;
-
-	sid_i &= IMX95_SID_MASK;
-
-	if (sid_i != rid)
-		return imx_pcie_config_lut(imx_pcie, rid, sid_i);
-
-	/* Use dwc built-in MSI controller */
-	return 0;
-}
-
-static void imx_pcie_del_device(struct imx_pcie *imx_pcie, struct pci_dev *pdev)
-{
-	imx_pcie_remove_lut(imx_pcie, pci_dev_id(pdev));
-}
-
-
-static int imx_pcie_bus_notifier(struct notifier_block *nb, unsigned long action, void *data)
-{
-	struct pci_host_bridge *host;
-	struct imx_pcie *imx_pcie;
-	struct pci_dev *pdev;
-	int err;
-
-	pdev = to_pci_dev(data);
-	host = pci_find_host_bridge(pdev->bus);
-
-	if (!imx_pcie_match_device(host->bus))
-		return NOTIFY_OK;
-
-	imx_pcie = to_imx_pcie(to_dw_pcie_from_pp(host->sysdata));
-
-	if (!imx_check_flag(imx_pcie, IMX_PCIE_FLAG_MONITOR_DEV))
-		return NOTIFY_OK;
-
-	switch (action) {
-	case BUS_NOTIFY_ADD_DEVICE:
-		err = imx_pcie_add_device(imx_pcie, pdev);
-		if (err)
-			return notifier_from_errno(err);
-		break;
-	case BUS_NOTIFY_DEL_DEVICE:
-		imx_pcie_del_device(imx_pcie, pdev);
-		break;
-	default:
-		return NOTIFY_DONE;
-	}
-
-	return NOTIFY_OK;
-}
-
-static struct notifier_block imx_pcie_nb = {
-	.notifier_call = imx_pcie_bus_notifier,
-};
-
-static int imx_pcie_suspend(struct device *dev)
-{
-	struct imx_pcie *imx_pcie = dev_get_drvdata(dev);
-
-	if (imx_pcie->host_wake_irq >= 0)
-		enable_irq_wake(imx_pcie->host_wake_irq);
-
-	return 0;
-}
-
-static int imx_pcie_resume(struct device *dev)
-{
-	struct imx_pcie *imx_pcie = dev_get_drvdata(dev);
-
-	if (imx_pcie->host_wake_irq >= 0)
-		disable_irq_wake(imx_pcie->host_wake_irq);
 
 	return 0;
 }
@@ -1744,88 +1325,7 @@ static int imx_pcie_resume(struct device *dev)
 static const struct dev_pm_ops imx_pcie_pm_ops = {
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(imx_pcie_suspend_noirq,
 				  imx_pcie_resume_noirq)
-	SYSTEM_SLEEP_PM_OPS(imx_pcie_suspend, imx_pcie_resume)
 };
-
-static irqreturn_t host_wake_irq_handler(int irq, void *priv)
-{
-	struct imx_pcie *imx_pcie = priv;
-	struct device *dev = imx_pcie->pci->dev;
-
-	dev_dbg(dev, "%s: host wakeup by pcie", __func__);
-
-	/* Notify PM core we are wakeup source */
-	pm_wakeup_event(dev, 0);
-	pm_system_wakeup();
-
-	return IRQ_HANDLED;
-}
-
-static irqreturn_t imx_pcie_link_irq_handler(int irq, void *priv)
-{
-	u32 val;
-	struct imx_pcie *imx_pcie = (struct imx_pcie *) priv;
-	struct dw_pcie *pci = imx_pcie->pci;
-	struct device *dev = pci->dev;
-
-	regmap_read(imx_pcie->iomuxc_gpr, IMX95_LINK_INT_CTRL_STS, &val);
-	imx_pcie->link_status = val;
-	regmap_set_bits(imx_pcie->iomuxc_gpr, IMX95_LINK_INT_CTRL_STS,
-			IMX95_LINK_DOWN_INT_STS | IMX95_LINK_UP_INT_STS);
-
-	if (val & IMX95_LINK_DOWN_INT_STS) {
-		dev_info(dev, "PCIe(LNK_STS:0x%08x) link down detected\n", val);
-		regmap_clear_bits(imx_pcie->iomuxc_gpr, IMX95_LINK_INT_CTRL_STS,
-				  IMX95_LINK_DOWN_INT_EN);
-	}
-	if (val & IMX95_LINK_UP_INT_STS) {
-		dev_info(dev, "PCIe(LNK_STS:0x%08x) link up detected\n", val);
-		regmap_clear_bits(imx_pcie->iomuxc_gpr, IMX95_LINK_INT_CTRL_STS,
-				  IMX95_LINK_UP_INT_EN);
-	}
-
-	/* Clear status of other MISC INTs */
-	regmap_read(imx_pcie->iomuxc_gpr, IMX95_PE0_INT_STS, &val);
-	if (unlikely(val))
-		regmap_write(imx_pcie->iomuxc_gpr, IMX95_PE0_INT_STS, val);
-
-	return IRQ_WAKE_THREAD;
-}
-
-static irqreturn_t imx_pcie_link_irq_handler_thread(int irq, void *priv)
-{
-	struct pci_dev *pdev __free(pci_dev_put) = NULL;
-	struct imx_pcie *imx_pcie = (struct imx_pcie *)priv;
-	struct dw_pcie *pci = imx_pcie->pci;
-	struct dw_pcie_rp *pp = &pci->pp;
-	struct device *dev = pci->dev;
-	u32 val = imx_pcie->link_status;
-
-	if (val & IMX95_LINK_DOWN_INT_STS) {
-		dev_dbg(dev, "Stop root bus and handle link down\n");
-		pdev = pp->bridge->bus->self;
-		if (pdev) {
-			pci_lock_rescan_remove();
-			pci_stop_and_remove_bus_device(pdev);
-			pci_dev_put(pdev);
-			pci_unlock_rescan_remove();
-		}
-		pci_host_handle_link_down(pp->bridge);
-		regmap_set_bits(imx_pcie->iomuxc_gpr, IMX95_LINK_INT_CTRL_STS,
-				IMX95_LINK_DOWN_INT_EN);
-	}
-
-	if (val & IMX95_LINK_UP_INT_STS) {
-		dev_dbg(dev, "Rescan bus after link up is detected\n");
-		pci_lock_rescan_remove();
-		pci_rescan_bus(pp->bridge->bus);
-		pci_unlock_rescan_remove();
-		regmap_set_bits(imx_pcie->iomuxc_gpr, IMX95_LINK_INT_CTRL_STS,
-				IMX95_LINK_UP_INT_EN);
-	}
-
-	return IRQ_HANDLED;
-}
 
 static int imx_pcie_probe(struct platform_device *pdev)
 {
@@ -1833,10 +1333,11 @@ static int imx_pcie_probe(struct platform_device *pdev)
 	struct dw_pcie *pci;
 	struct imx_pcie *imx_pcie;
 	struct device_node *np;
+	struct resource *dbi_base;
 	struct device_node *node = dev->of_node;
-	struct gpio_desc *host_wake_gpio;
-	int ret, domain, i;
+	int ret;
 	u16 val;
+	int i;
 
 	imx_pcie = devm_kzalloc(dev, sizeof(*imx_pcie), GFP_KERNEL);
 	if (!imx_pcie)
@@ -1848,15 +1349,10 @@ static int imx_pcie_probe(struct platform_device *pdev)
 
 	pci->dev = dev;
 	pci->ops = &dw_pcie_ops;
+	pci->pp.ops = &imx_pcie_host_ops;
 
 	imx_pcie->pci = pci;
 	imx_pcie->drvdata = of_device_get_match_data(dev);
-
-	pci->pp.ops = &imx_pcie_host_dw_pme_ops;
-	if (imx_pcie->drvdata->ops)
-		pci->pp.ops = imx_pcie->drvdata->ops;
-
-	mutex_init(&imx_pcie->lock);
 
 	/* Find the PHY if one is defined, only imx7d uses it */
 	np = of_parse_phandle(node, "fsl,imx7d-pcie-phy", 0);
@@ -1873,6 +1369,10 @@ static int imx_pcie_probe(struct platform_device *pdev)
 			return PTR_ERR(imx_pcie->phy_base);
 	}
 
+	pci->dbi_base = devm_platform_get_and_ioremap_resource(pdev, 0, &dbi_base);
+	if (IS_ERR(pci->dbi_base))
+		return PTR_ERR(pci->dbi_base);
+
 	/* Fetch GPIOs */
 	imx_pcie->reset_gpiod = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(imx_pcie->reset_gpiod))
@@ -1880,17 +1380,16 @@ static int imx_pcie_probe(struct platform_device *pdev)
 				     "unable to get reset gpio\n");
 	gpiod_set_consumer_name(imx_pcie->reset_gpiod, "PCIe reset");
 
+	if (imx_pcie->drvdata->clks_cnt >= IMX_PCIE_MAX_CLKS)
+		return dev_err_probe(dev, -ENOMEM, "clks_cnt is too big\n");
+
+	for (i = 0; i < imx_pcie->drvdata->clks_cnt; i++)
+		imx_pcie->clks[i].id = imx_pcie->drvdata->clk_names[i];
+
 	/* Fetch clocks */
-	imx_pcie->num_clks = devm_clk_bulk_get_all(dev, &imx_pcie->clks);
-	if (imx_pcie->num_clks < 0)
-		return dev_err_probe(dev, imx_pcie->num_clks,
-				     "failed to get clocks\n");
-	for (i = 0; i < imx_pcie->num_clks; i++) {
-		if (strncmp(imx_pcie->clks[i].id, "ext-ref", 7) == 0)
-			imx_pcie->enable_ext_refclk = true;
-		else
-			imx_pcie->enable_ext_refclk = false;
-	}
+	ret = devm_clk_bulk_get(dev, imx_pcie->drvdata->clks_cnt, imx_pcie->clks);
+	if (ret)
+		return ret;
 
 	if (imx_check_flag(imx_pcie, IMX_PCIE_FLAG_HAS_PHYDRV)) {
 		imx_pcie->phy = devm_phy_get(dev, "pcie-phy");
@@ -1916,14 +1415,18 @@ static int imx_pcie_probe(struct platform_device *pdev)
 	switch (imx_pcie->drvdata->variant) {
 	case IMX8MQ:
 	case IMX8MQ_EP:
-		domain = of_get_pci_domain_nr(node);
-		if (domain < 0 || domain > 1)
-			return dev_err_probe(dev, -ENODEV, "no \"linux,pci-domain\" property in devicetree\n");
-
-		imx_pcie->controller_id = domain;
+		if (dbi_base->start == IMX8MQ_PCIE2_BASE_ADDR)
+			imx_pcie->controller_id = 1;
 		break;
 	default:
 		break;
+	}
+
+	/* Grab turnoff reset */
+	imx_pcie->turnoff_reset = devm_reset_control_get_optional_exclusive(dev, "turnoff");
+	if (IS_ERR(imx_pcie->turnoff_reset)) {
+		dev_err(dev, "Failed to get TURNOFF reset control\n");
+		return PTR_ERR(imx_pcie->turnoff_reset);
 	}
 
 	if (imx_pcie->drvdata->gpr) {
@@ -1979,21 +1482,16 @@ static int imx_pcie_probe(struct platform_device *pdev)
 	pci->max_link_speed = 1;
 	of_property_read_u32(node, "fsl,max-link-speed", &pci->max_link_speed);
 
-	/*
-	 * CLKREQ# signal is an open drain, active low signal that is
-	 * driven by the add-in card to requtest reference clock refer
-	 * to Chapter 2.10 CLKREQ# Signal of PCI Express Card
-	 * Electromechanical Specification Rev 6.0.
-	 * If it's present in the device node of board, that means the
-	 * CLKREQ# signal had been driven low by add-in card.
-	 * Otherwise, CLKREQ# signal would be overridden to active low
-	 * by system.
-	 */
-	imx_pcie->supports_clkreq =
-		of_property_read_bool(node, "supports-clkreq");
-	ret = devm_regulator_get_enable_optional(&pdev->dev, "vpcie");
+	ret = devm_regulator_get_enable_optional(&pdev->dev, "vpcie3v3aux");
 	if (ret < 0 && ret != -ENODEV)
-		return dev_err_probe(dev, ret, "failed to enable vpcie");
+		return dev_err_probe(dev, ret, "failed to enable Vaux supply\n");
+
+	imx_pcie->vpcie = devm_regulator_get_optional(&pdev->dev, "vpcie");
+	if (IS_ERR(imx_pcie->vpcie)) {
+		if (PTR_ERR(imx_pcie->vpcie) != -ENODEV)
+			return PTR_ERR(imx_pcie->vpcie);
+		imx_pcie->vpcie = NULL;
+	}
 
 	imx_pcie->vph = devm_regulator_get_optional(&pdev->dev, "vph");
 	if (IS_ERR(imx_pcie->vph)) {
@@ -2013,7 +1511,6 @@ static int imx_pcie_probe(struct platform_device *pdev)
 		if (ret < 0)
 			return ret;
 	} else {
-		pci->pp.use_atu_msg = true;
 		ret = dw_pcie_host_init(&pci->pp);
 		if (ret < 0)
 			return ret;
@@ -2025,50 +1522,6 @@ static int imx_pcie_probe(struct platform_device *pdev)
 			val |= PCI_MSI_FLAGS_ENABLE;
 			dw_pcie_writew_dbi(pci, offset + PCI_MSI_FLAGS, val);
 		}
-
-		/* Get link up/down event irq if LINK_NOTIFY flag is present */
-		if (imx_check_flag(imx_pcie, IMX_PCIE_FLAG_LINK_NOTIFY)) {
-			i = platform_get_irq_byname(pdev, "intr");
-			if (i < 0)
-				return dev_err_probe(dev, ret,
-						     "unable to find LNK notify IRQ\n");
-			ret = devm_request_threaded_irq(dev, i, imx_pcie_link_irq_handler,
-							imx_pcie_link_irq_handler_thread,
-							IRQF_SHARED,
-							"lnk_notify", imx_pcie);
-			if (ret)
-				return dev_err_probe(dev, ret,
-						     "unable to request LNK notify IRQ\n");
-
-			regmap_set_bits(imx_pcie->iomuxc_gpr, IMX95_LINK_INT_CTRL_STS,
-					IMX95_LINK_DOWN_INT_EN | IMX95_LINK_UP_INT_EN);
-		}
-
-		/* host wakeup support */
-		imx_pcie->host_wake_irq = -1;
-		host_wake_gpio = devm_gpiod_get_optional(dev, "host-wake", GPIOD_IN);
-		if (IS_ERR(host_wake_gpio))
-			return PTR_ERR(host_wake_gpio);
-
-		if (host_wake_gpio != NULL) {
-			imx_pcie->host_wake_irq = gpiod_to_irq(host_wake_gpio);
-			ret = devm_request_threaded_irq(dev, imx_pcie->host_wake_irq, NULL,
-							host_wake_irq_handler,
-							IRQF_ONESHOT | IRQF_TRIGGER_FALLING,
-							"host_wake", imx_pcie);
-			if (ret) {
-				dev_err(dev, "Failed to request host_wake_irq %d (%d)\n",
-					imx_pcie->host_wake_irq, ret);
-				imx_pcie->host_wake_irq = -1;
-				return ret;
-			}
-
-			if (device_init_wakeup(dev, true)) {
-				dev_err(dev, "fail to init host_wake_irq\n");
-				imx_pcie->host_wake_irq = -1;
-				return ret;
-			}
-		}
 	}
 
 	return 0;
@@ -2078,25 +1531,27 @@ static void imx_pcie_shutdown(struct platform_device *pdev)
 {
 	struct imx_pcie *imx_pcie = platform_get_drvdata(pdev);
 
-	if (imx_pcie->host_wake_irq >= 0) {
-		device_init_wakeup(&pdev->dev, false);
-		disable_irq(imx_pcie->host_wake_irq);
-		imx_pcie->host_wake_irq = -1;
-	}
-
 	/* bring down link, so bootloader gets clean state in case of reboot */
 	imx_pcie_assert_core_reset(imx_pcie);
 }
+
+static const char * const imx6q_clks[] = {"pcie_bus", "pcie", "pcie_phy"};
+static const char * const imx8mm_clks[] = {"pcie_bus", "pcie", "pcie_aux"};
+static const char * const imx8mq_clks[] = {"pcie_bus", "pcie", "pcie_phy", "pcie_aux"};
+static const char * const imx6sx_clks[] = {"pcie_bus", "pcie", "pcie_phy", "pcie_inbound_axi"};
+static const char * const imx8q_clks[] = {"mstr", "slv", "dbi"};
 
 static const struct imx_pcie_drvdata drvdata[] = {
 	[IMX6Q] = {
 		.variant = IMX6Q,
 		.flags = IMX_PCIE_FLAG_IMX_PHY |
-			 IMX_PCIE_FLAG_SPEED_CHANGE_WORKAROUND |
+			 IMX_PCIE_FLAG_IMX_SPEED_CHANGE |
 			 IMX_PCIE_FLAG_BROKEN_SUSPEND |
 			 IMX_PCIE_FLAG_SUPPORTS_SUSPEND,
 		.dbi_length = 0x200,
 		.gpr = "fsl,imx6q-iomuxc-gpr",
+		.clk_names = imx6q_clks,
+		.clks_cnt = ARRAY_SIZE(imx6q_clks),
 		.ltssm_off = IOMUXC_GPR12,
 		.ltssm_mask = IMX6Q_GPR12_PCIE_CTL_2,
 		.mode_off[0] = IOMUXC_GPR12,
@@ -2108,25 +1563,27 @@ static const struct imx_pcie_drvdata drvdata[] = {
 	[IMX6SX] = {
 		.variant = IMX6SX,
 		.flags = IMX_PCIE_FLAG_IMX_PHY |
-			 IMX_PCIE_FLAG_SPEED_CHANGE_WORKAROUND |
+			 IMX_PCIE_FLAG_IMX_SPEED_CHANGE |
 			 IMX_PCIE_FLAG_SUPPORTS_SUSPEND,
 		.gpr = "fsl,imx6q-iomuxc-gpr",
+		.clk_names = imx6sx_clks,
+		.clks_cnt = ARRAY_SIZE(imx6sx_clks),
 		.ltssm_off = IOMUXC_GPR12,
 		.ltssm_mask = IMX6Q_GPR12_PCIE_CTL_2,
 		.mode_off[0] = IOMUXC_GPR12,
 		.mode_mask[0] = IMX6Q_GPR12_DEVICE_TYPE,
 		.init_phy = imx6sx_pcie_init_phy,
-		.enable_ref_clk = imx6sx_pcie_enable_ref_clk,
 		.core_reset = imx6sx_pcie_core_reset,
-		.ops = &imx_pcie_host_ops,
 	},
 	[IMX6QP] = {
 		.variant = IMX6QP,
 		.flags = IMX_PCIE_FLAG_IMX_PHY |
-			 IMX_PCIE_FLAG_SPEED_CHANGE_WORKAROUND |
+			 IMX_PCIE_FLAG_IMX_SPEED_CHANGE |
 			 IMX_PCIE_FLAG_SUPPORTS_SUSPEND,
 		.dbi_length = 0x200,
 		.gpr = "fsl,imx6q-iomuxc-gpr",
+		.clk_names = imx6q_clks,
+		.clks_cnt = ARRAY_SIZE(imx6q_clks),
 		.ltssm_off = IOMUXC_GPR12,
 		.ltssm_mask = IMX6Q_GPR12_PCIE_CTL_2,
 		.mode_off[0] = IOMUXC_GPR12,
@@ -2134,7 +1591,6 @@ static const struct imx_pcie_drvdata drvdata[] = {
 		.init_phy = imx_pcie_init_phy,
 		.enable_ref_clk = imx6q_pcie_enable_ref_clk,
 		.core_reset = imx6qp_pcie_core_reset,
-		.ops = &imx_pcie_host_ops,
 	},
 	[IMX7D] = {
 		.variant = IMX7D,
@@ -2142,6 +1598,8 @@ static const struct imx_pcie_drvdata drvdata[] = {
 			 IMX_PCIE_FLAG_HAS_APP_RESET |
 			 IMX_PCIE_FLAG_HAS_PHY_RESET,
 		.gpr = "fsl,imx7d-iomuxc-gpr",
+		.clk_names = imx6q_clks,
+		.clks_cnt = ARRAY_SIZE(imx6q_clks),
 		.mode_off[0] = IOMUXC_GPR12,
 		.mode_mask[0] = IMX6Q_GPR12_DEVICE_TYPE,
 		.init_phy = imx7d_pcie_init_phy,
@@ -2150,10 +1608,11 @@ static const struct imx_pcie_drvdata drvdata[] = {
 	},
 	[IMX8MQ] = {
 		.variant = IMX8MQ,
-		.flags = IMX_PCIE_FLAG_SUPPORTS_SUSPEND |
-			 IMX_PCIE_FLAG_HAS_APP_RESET |
+		.flags = IMX_PCIE_FLAG_HAS_APP_RESET |
 			 IMX_PCIE_FLAG_HAS_PHY_RESET,
 		.gpr = "fsl,imx8mq-iomuxc-gpr",
+		.clk_names = imx8mq_clks,
+		.clks_cnt = ARRAY_SIZE(imx8mq_clks),
 		.mode_off[0] = IOMUXC_GPR12,
 		.mode_mask[0] = IMX6Q_GPR12_DEVICE_TYPE,
 		.mode_off[1] = IOMUXC_GPR12,
@@ -2167,6 +1626,8 @@ static const struct imx_pcie_drvdata drvdata[] = {
 			 IMX_PCIE_FLAG_HAS_PHYDRV |
 			 IMX_PCIE_FLAG_HAS_APP_RESET,
 		.gpr = "fsl,imx8mm-iomuxc-gpr",
+		.clk_names = imx8mm_clks,
+		.clks_cnt = ARRAY_SIZE(imx8mm_clks),
 		.mode_off[0] = IOMUXC_GPR12,
 		.mode_mask[0] = IMX6Q_GPR12_DEVICE_TYPE,
 		.enable_ref_clk = imx8mm_pcie_enable_ref_clk,
@@ -2177,6 +1638,8 @@ static const struct imx_pcie_drvdata drvdata[] = {
 			 IMX_PCIE_FLAG_HAS_PHYDRV |
 			 IMX_PCIE_FLAG_HAS_APP_RESET,
 		.gpr = "fsl,imx8mp-iomuxc-gpr",
+		.clk_names = imx8mm_clks,
+		.clks_cnt = ARRAY_SIZE(imx8mm_clks),
 		.mode_off[0] = IOMUXC_GPR12,
 		.mode_mask[0] = IMX6Q_GPR12_DEVICE_TYPE,
 		.enable_ref_clk = imx8mm_pcie_enable_ref_clk,
@@ -2184,86 +1647,20 @@ static const struct imx_pcie_drvdata drvdata[] = {
 	[IMX8Q] = {
 		.variant = IMX8Q,
 		.flags = IMX_PCIE_FLAG_HAS_PHYDRV |
-			 IMX_PCIE_FLAG_SUPPORTS_SUSPEND |
 			 IMX_PCIE_FLAG_CPU_ADDR_FIXUP,
-	},
-	[IMX8Q_EP] = {
-		.variant = IMX8Q_EP,
-		.flags = IMX_PCIE_FLAG_HAS_PHYDRV |
-			 IMX_PCIE_FLAG_CPU_ADDR_FIXUP,
-		.mode = DW_PCIE_EP_TYPE,
-		.epc_features = &imx8q_pcie_epc_features,
+		.clk_names = imx8q_clks,
+		.clks_cnt = ARRAY_SIZE(imx8q_clks),
 	},
 	[IMX95] = {
 		.variant = IMX95,
-		.flags = IMX_PCIE_FLAG_HAS_SERDES |
-			 IMX_PCIE_FLAG_SUPPORTS_SUSPEND |
-			 IMX_PCIE_FLAG_LINK_NOTIFY |
-			 IMX_PCIE_FLAG_MONITOR_DEV,
+		.flags = IMX_PCIE_FLAG_HAS_SERDES,
+		.clk_names = imx8mq_clks,
+		.clks_cnt = ARRAY_SIZE(imx8mq_clks),
 		.ltssm_off = IMX95_PE0_GEN_CTRL_3,
 		.ltssm_mask = IMX95_PCIE_LTSSM_EN,
 		.mode_off[0]  = IMX95_PE0_GEN_CTRL_1,
 		.mode_mask[0] = IMX95_PCIE_DEVICE_TYPE,
 		.init_phy = imx95_pcie_init_phy,
-		.core_reset = imx95_pcie_core_reset,
-		.post_config = imx95_pcie_post_config,
-	},
-	[IMX6Q_EP] = {
-		.variant = IMX6Q_EP,
-		.flags = IMX_PCIE_FLAG_IMX_PHY,
-		.mode = DW_PCIE_EP_TYPE,
-		.dbi_length = 0x200,
-		.gpr = "fsl,imx6q-iomuxc-gpr",
-		.ltssm_off = IOMUXC_GPR12,
-		.ltssm_mask = IMX6Q_GPR12_PCIE_CTL_2,
-		.mode_off[0] = IOMUXC_GPR12,
-		.mode_mask[0] = IMX6Q_GPR12_DEVICE_TYPE,
-		.epc_features = &imx6q_pcie_epc_features,
-		.init_phy = imx_pcie_init_phy,
-		.enable_ref_clk = imx6q_pcie_enable_ref_clk,
-		.core_reset = imx6q_pcie_core_reset,
-	},
-	[IMX6SX_EP] = {
-		.variant = IMX6SX_EP,
-		.flags = IMX_PCIE_FLAG_IMX_PHY,
-		.mode = DW_PCIE_EP_TYPE,
-		.gpr = "fsl,imx6q-iomuxc-gpr",
-		.ltssm_off = IOMUXC_GPR12,
-		.ltssm_mask = IMX6Q_GPR12_PCIE_CTL_2,
-		.mode_off[0] = IOMUXC_GPR12,
-		.mode_mask[0] = IMX6Q_GPR12_DEVICE_TYPE,
-		.epc_features = &imx6q_pcie_epc_features,
-		.init_phy = imx6sx_pcie_init_phy,
-		.enable_ref_clk = imx6sx_pcie_enable_ref_clk,
-		.core_reset = imx6sx_pcie_core_reset,
-	},
-	[IMX6QP_EP] = {
-		.variant = IMX6QP_EP,
-		.flags = IMX_PCIE_FLAG_IMX_PHY,
-		.mode = DW_PCIE_EP_TYPE,
-		.dbi_length = 0x200,
-		.gpr = "fsl,imx6q-iomuxc-gpr",
-		.ltssm_off = IOMUXC_GPR12,
-		.ltssm_mask = IMX6Q_GPR12_PCIE_CTL_2,
-		.mode_off[0] = IOMUXC_GPR12,
-		.mode_mask[0] = IMX6Q_GPR12_DEVICE_TYPE,
-		.epc_features = &imx6q_pcie_epc_features,
-		.init_phy = imx_pcie_init_phy,
-		.enable_ref_clk = imx6q_pcie_enable_ref_clk,
-		.core_reset = imx6qp_pcie_core_reset,
-	},
-	[IMX7D_EP] = {
-		.variant = IMX7D_EP,
-		.flags = IMX_PCIE_FLAG_HAS_APP_RESET |
-			 IMX_PCIE_FLAG_HAS_PHY_RESET,
-		.mode = DW_PCIE_EP_TYPE,
-		.gpr = "fsl,imx7d-iomuxc-gpr",
-		.mode_off[0] = IOMUXC_GPR12,
-		.mode_mask[0] = IMX6Q_GPR12_DEVICE_TYPE,
-		.epc_features = &imx6q_pcie_epc_features,
-		.init_phy = imx7d_pcie_init_phy,
-		.enable_ref_clk = imx7d_pcie_enable_ref_clk,
-		.core_reset = imx7d_pcie_core_reset,
 	},
 	[IMX8MQ_EP] = {
 		.variant = IMX8MQ_EP,
@@ -2271,11 +1668,13 @@ static const struct imx_pcie_drvdata drvdata[] = {
 			 IMX_PCIE_FLAG_HAS_PHY_RESET,
 		.mode = DW_PCIE_EP_TYPE,
 		.gpr = "fsl,imx8mq-iomuxc-gpr",
+		.clk_names = imx8mq_clks,
+		.clks_cnt = ARRAY_SIZE(imx8mq_clks),
 		.mode_off[0] = IOMUXC_GPR12,
 		.mode_mask[0] = IMX6Q_GPR12_DEVICE_TYPE,
 		.mode_off[1] = IOMUXC_GPR12,
 		.mode_mask[1] = IMX8MQ_GPR12_PCIE2_CTRL_DEVICE_TYPE,
-		.epc_features = &imx8mq_pcie_epc_features,
+		.epc_features = &imx8q_pcie_epc_features,
 		.init_phy = imx8mq_pcie_init_phy,
 		.enable_ref_clk = imx8mm_pcie_enable_ref_clk,
 	},
@@ -2285,6 +1684,8 @@ static const struct imx_pcie_drvdata drvdata[] = {
 			 IMX_PCIE_FLAG_HAS_PHYDRV,
 		.mode = DW_PCIE_EP_TYPE,
 		.gpr = "fsl,imx8mm-iomuxc-gpr",
+		.clk_names = imx8mm_clks,
+		.clks_cnt = ARRAY_SIZE(imx8mm_clks),
 		.mode_off[0] = IOMUXC_GPR12,
 		.mode_mask[0] = IMX6Q_GPR12_DEVICE_TYPE,
 		.epc_features = &imx8m_pcie_epc_features,
@@ -2296,6 +1697,8 @@ static const struct imx_pcie_drvdata drvdata[] = {
 			 IMX_PCIE_FLAG_HAS_PHYDRV,
 		.mode = DW_PCIE_EP_TYPE,
 		.gpr = "fsl,imx8mp-iomuxc-gpr",
+		.clk_names = imx8mm_clks,
+		.clks_cnt = ARRAY_SIZE(imx8mm_clks),
 		.mode_off[0] = IOMUXC_GPR12,
 		.mode_mask[0] = IMX6Q_GPR12_DEVICE_TYPE,
 		.epc_features = &imx8m_pcie_epc_features,
@@ -2306,11 +1709,15 @@ static const struct imx_pcie_drvdata drvdata[] = {
 		.flags = IMX_PCIE_FLAG_HAS_PHYDRV,
 		.mode = DW_PCIE_EP_TYPE,
 		.epc_features = &imx8q_pcie_epc_features,
+		.clk_names = imx8q_clks,
+		.clks_cnt = ARRAY_SIZE(imx8q_clks),
 	},
 	[IMX95_EP] = {
 		.variant = IMX95_EP,
 		.flags = IMX_PCIE_FLAG_HAS_SERDES |
 			 IMX_PCIE_FLAG_SUPPORT_64BIT,
+		.clk_names = imx8mq_clks,
+		.clks_cnt = ARRAY_SIZE(imx8mq_clks),
 		.ltssm_off = IMX95_PE0_GEN_CTRL_3,
 		.ltssm_mask = IMX95_PCIE_LTSSM_EN,
 		.mode_off[0]  = IMX95_PE0_GEN_CTRL_1,
@@ -2331,10 +1738,6 @@ static const struct of_device_id imx_pcie_of_match[] = {
 	{ .compatible = "fsl,imx8mp-pcie", .data = &drvdata[IMX8MP], },
 	{ .compatible = "fsl,imx8q-pcie", .data = &drvdata[IMX8Q], },
 	{ .compatible = "fsl,imx95-pcie", .data = &drvdata[IMX95], },
-	{ .compatible = "fsl,imx6q-pcie-ep",  .data = &drvdata[IMX6Q_EP],  },
-	{ .compatible = "fsl,imx6sx-pcie-ep", .data = &drvdata[IMX6SX_EP], },
-	{ .compatible = "fsl,imx6qp-pcie-ep", .data = &drvdata[IMX6QP_EP], },
-	{ .compatible = "fsl,imx7d-pcie-ep",  .data = &drvdata[IMX7D_EP],  },
 	{ .compatible = "fsl,imx8mq-pcie-ep", .data = &drvdata[IMX8MQ_EP], },
 	{ .compatible = "fsl,imx8mm-pcie-ep", .data = &drvdata[IMX8MM_EP], },
 	{ .compatible = "fsl,imx8mp-pcie-ep", .data = &drvdata[IMX8MP_EP], },
@@ -2355,25 +1758,17 @@ static struct platform_driver imx_pcie_driver = {
 	.shutdown = imx_pcie_shutdown,
 };
 
-static bool imx_pcie_match_device(struct pci_bus *bus)
-{
-	/* Bus parent is the PCI bridge, its parent is this platform driver */
-	if (!bus->dev.parent || !bus->dev.parent->parent)
-		return false;
-
-	/* Make sure we only quirk devices associated with this driver */
-	if (bus->dev.parent->parent->driver != &imx_pcie_driver.driver)
-		return false;
-
-	return true;
-}
-
 static void imx_pcie_quirk(struct pci_dev *dev)
 {
 	struct pci_bus *bus = dev->bus;
 	struct dw_pcie_rp *pp = bus->sysdata;
 
-	if (!imx_pcie_match_device(bus))
+	/* Bus parent is the PCI bridge, its parent is this platform driver */
+	if (!bus->dev.parent || !bus->dev.parent->parent)
+		return;
+
+	/* Make sure we only quirk devices associated with this driver */
+	if (bus->dev.parent->parent->driver != &imx_pcie_driver.driver)
 		return;
 
 	if (pci_is_root_bus(bus)) {
@@ -2396,8 +1791,6 @@ DECLARE_PCI_FIXUP_CLASS_HEADER(PCI_VENDOR_ID_SYNOPSYS, 0xabcd,
 
 static int __init imx_pcie_init(void)
 {
-	int ret;
-
 #ifdef CONFIG_ARM
 	struct device_node *np;
 
@@ -2416,17 +1809,7 @@ static int __init imx_pcie_init(void)
 	hook_fault_code(8, imx6q_pcie_abort_handler, SIGBUS, 0,
 			"external abort on non-linefetch");
 #endif
-	ret = bus_register_notifier(&pci_bus_type, &imx_pcie_nb);
-	if (ret)
-		return ret;
 
 	return platform_driver_register(&imx_pcie_driver);
 }
-
-static void __exit imx_pcie_exit(void)
-{
-	bus_unregister_notifier(&pci_bus_type, &imx_pcie_nb);
-}
-
 device_initcall(imx_pcie_init);
-__exitcall(imx_pcie_exit);

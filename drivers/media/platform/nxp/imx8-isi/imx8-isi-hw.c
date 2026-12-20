@@ -80,18 +80,6 @@ void mxc_isi_channel_set_outbuf(struct mxc_isi_pipe *pipe,
 	mxc_isi_write(pipe, CHNL_OUT_BUF_CTRL, val);
 }
 
-void mxc_isi_channel_set_max_size(struct mxc_isi_pipe *pipe,
-				  const struct v4l2_pix_format_mplane *pix,
-				  const bool buf_max_size)
-{
-	if (!buf_max_size)
-		return;
-
-	mxc_isi_write(pipe, CHNL_OUT_BUF_MAX_SIZE_Y, pix->plane_fmt[0].sizeimage);
-	mxc_isi_write(pipe, CHNL_OUT_BUF_MAX_SIZE_U, pix->plane_fmt[1].sizeimage);
-	mxc_isi_write(pipe, CHNL_OUT_BUF_MAX_SIZE_V, pix->plane_fmt[2].sizeimage);
-}
-
 void mxc_isi_channel_m2m_start(struct mxc_isi_pipe *pipe)
 {
 	u32 val;
@@ -125,12 +113,13 @@ static u32 mxc_isi_channel_scaling_ratio(unsigned int from, unsigned int to,
 		*dec = 8;
 
 	/*
-	 * As mentioned in reference manual, ISI actual output line
-	 * value will be rounded up to an integer, so in some cases,
-	 * its output line value will bigger than the value set by
-	 * user. So adjust scale factor to make them equal.
+	 * The ISI rounds output dimensions up to the next integer (i.MX93 RM
+	 * section 57.7.8). Calculate the scale factor such that the theoretical
+	 * output (input / scale_factor) rounds up to exactly the desired
+	 * output.
 	 */
-	return min_t(u32, DIV_ROUND_UP(from * 0x1000, to * *dec), ISI_DOWNSCALE_THRESHOLD);
+	return min_t(u32, DIV_ROUND_UP(from * 0x1000, to * *dec),
+		     ISI_DOWNSCALE_THRESHOLD);
 }
 
 static void mxc_isi_channel_set_scaling(struct mxc_isi_pipe *pipe,
@@ -341,6 +330,8 @@ static void mxc_isi_channel_set_control(struct mxc_isi_pipe *pipe,
 	if (pipe->chained)
 		val |= CHNL_CTRL_CHAIN_BUF(CHNL_CTRL_CHAIN_BUF_2_CHAIN);
 
+	val |= CHNL_CTRL_BLANK_PXL(0xff);
+
 	/* Input source (including VC configuration for CSI-2) */
 	if (input == MXC_ISI_INPUT_MEM) {
 		/*
@@ -356,8 +347,7 @@ static void mxc_isi_channel_set_control(struct mxc_isi_pipe *pipe,
 	} else {
 		val |= CHNL_CTRL_SRC_TYPE(CHNL_CTRL_SRC_TYPE_DEVICE);
 		val |= CHNL_CTRL_SRC_INPUT(input);
-		val |= CHNL_CTRL_MIPI_VC_ID(pipe->vc & 0x3);
-		val |= CHNL_CTRL_VC_ID_1((pipe->vc >> 2) & 0x1);
+		val |= CHNL_CTRL_MIPI_VC_ID(0); /* FIXME: For CSI-2 only */
 	}
 
 	mxc_isi_write(pipe, CHNL_CTRL, val);
@@ -380,10 +370,6 @@ void mxc_isi_channel_config(struct mxc_isi_pipe *pipe,
 	mxc_isi_write(pipe, CHNL_IMG_CFG,
 		      CHNL_IMG_CFG_HEIGHT(in_size->height) |
 		      CHNL_IMG_CFG_WIDTH(in_size->width));
-
-	/* temp, will verify with imx95 */
-	if (pipe->isi->pdata->raw32_chan_cfg)
-		mxc_isi_write(pipe, CHNL_IMG_CFG2, in_size->width);
 
 	/* Scaling */
 	mxc_isi_channel_set_scaling(pipe, in_encoding, in_size, scale,
@@ -608,7 +594,7 @@ void mxc_isi_channel_release(struct mxc_isi_pipe *pipe)
  *
  * TODO: Support secondary line buffer for downscaling YUV420 images.
  */
-int mxc_isi_channel_chain(struct mxc_isi_pipe *pipe, bool bypass)
+int mxc_isi_channel_chain(struct mxc_isi_pipe *pipe)
 {
 	/* Channel chaining requires both line and output buffer. */
 	const u8 resources = MXC_ISI_CHANNEL_RES_OUTPUT_BUF
