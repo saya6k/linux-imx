@@ -75,6 +75,12 @@
 #define MERGE_FAIL	1
 #define MERGE_BLOCK	2
 
+int duet_max77696_display_temp(int *celsius);
+static u8 duet_wf_mode_version;
+static u32 duet_buf_pix_fmt = EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N;
+static u32 duet_waveform_mc;
+static unsigned int duet_epdc_bpp;
+core_param(duet_epdc_bpp, duet_epdc_bpp, uint, 0444);
 static unsigned long default_bpp = 16;
 static DEFINE_MUTEX(hard_lock);
 
@@ -309,6 +315,24 @@ static struct fb_videomode e97_v110_mode = {
 	.flag = 0,
 };
 
+/* Kindle Oasis (duet): Lab126 whisky panel EN060TC1 */
+static struct fb_videomode en060tc1_mode = {
+	.name = "EN060TC1",
+	.refresh = 85,
+	.xres = 1072,
+	.yres = 1448,
+	.pixclock = 80000000,
+	.left_margin = 20,
+	.right_margin = 56,
+	.upper_margin = 4,
+	.lower_margin = 7,
+	.hsync_len = 32,
+	.vsync_len = 1,
+	.sync = 0,
+	.vmode = FB_VMODE_NONINTERLACED,
+	.flag = 0,
+};
+
 static struct imx_epdc_fb_mode panel_modes[] = {
 	{
 		&e60_v110_mode,
@@ -361,6 +385,19 @@ static struct imx_epdc_fb_mode panel_modes[] = {
 		0,      /* gdoe_offs */
 		1,      /* gdclk_offs */
 		3,      /* num_ce */
+	},
+	{
+		&en060tc1_mode,
+		4,      /* vscan_holdoff */
+		10,     /* sdoed_width */
+		20,     /* sdoed_delay */
+		10,     /* sdoez_width */
+		20,     /* sdoez_delay */
+		465,    /* gdclk_hp_offs */
+		415,    /* gdsp_offs */
+		0,      /* gdoe_offs */
+		91,     /* gdclk_offs */
+		1,      /* num_ce */
 	}
 };
 
@@ -1018,18 +1055,18 @@ static void epdc_init_settings(struct mxc_epdc_fb_data *fb_data)
 
 	/* EPDC_FORMAT - 2bit TFT and 4bit Buf pixel format */
 	reg_val = EPDC_FORMAT_TFT_PIXEL_FORMAT_2BIT
-	    | EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N
+	    | duet_buf_pix_fmt
 	    | ((0x0 << EPDC_FORMAT_DEFAULT_TFT_PIXEL_OFFSET) &
 	       EPDC_FORMAT_DEFAULT_TFT_PIXEL_MASK);
 	__raw_writel(reg_val, EPDC_FORMAT);
 
-	/* EPDC_FIFOCTRL (disabled) */
-	reg_val =
-	    ((100 << EPDC_FIFOCTRL_FIFO_INIT_LEVEL_OFFSET) &
+	/* High-resolution FIFO thresholds prevent TCE underruns on 1072x1448. */
+	reg_val = EPDC_FIFOCTRL_ENABLE_PRIORITY |
+	    ((200 << EPDC_FIFOCTRL_FIFO_INIT_LEVEL_OFFSET) &
 	     EPDC_FIFOCTRL_FIFO_INIT_LEVEL_MASK)
-	    | ((200 << EPDC_FIFOCTRL_FIFO_H_LEVEL_OFFSET) &
+	    | ((255 << EPDC_FIFOCTRL_FIFO_H_LEVEL_OFFSET) &
 	       EPDC_FIFOCTRL_FIFO_H_LEVEL_MASK)
-	    | ((100 << EPDC_FIFOCTRL_FIFO_L_LEVEL_OFFSET) &
+	    | ((254 << EPDC_FIFOCTRL_FIFO_L_LEVEL_OFFSET) &
 	       EPDC_FIFOCTRL_FIFO_L_LEVEL_MASK);
 	__raw_writel(reg_val, EPDC_FIFOCTRL);
 
@@ -1061,6 +1098,8 @@ static void epdc_init_settings(struct mxc_epdc_fb_data *fb_data)
 	    ((epdc_mode->vscan_holdoff << EPDC_TCE_CTRL_VSCAN_HOLDOFF_OFFSET) &
 	     EPDC_TCE_CTRL_VSCAN_HOLDOFF_MASK)
 	    | EPDC_TCE_CTRL_PIXELS_PER_SDCLK_4;
+	if (of_machine_is_compatible("amazon,duet"))
+		reg_val |= EPDC_TCE_CTRL_SCAN_DIR_0_UP;
 	__raw_writel(reg_val, EPDC_TCE_CTRL);
 
 	/* EPDC_TCE_HSCAN */
@@ -1162,6 +1201,17 @@ static void epdc_init_settings(struct mxc_epdc_fb_data *fb_data)
 
 	__raw_writel(fb_data->waveform_buffer_phys, EPDC_WVADDR);
 	__raw_writel(fb_data->working_buffer_phys, EPDC_WB_ADDR);
+	if (duet_buf_pix_fmt == EPDC_FORMAT_BUF_PIXEL_FORMAT_P5N) {
+		__raw_writel(0x0000000f << 1, EPDC_HIST1_PARAM);
+		__raw_writel(0x00000f00 << 1, EPDC_HIST2_PARAM);
+		__raw_writel(0x0f0a0500 << 1, EPDC_HIST4_PARAM);
+		__raw_writel(0x07050301 << 1, EPDC_HIST8_PARAM0);
+		__raw_writel(0x0f0d0b09 << 1, EPDC_HIST8_PARAM1);
+		__raw_writel(0x03020100 << 1, EPDC_HIST16_PARAM0);
+		__raw_writel(0x07060504 << 1, EPDC_HIST16_PARAM1);
+		__raw_writel(0x0b0a0908 << 1, EPDC_HIST16_PARAM2);
+		__raw_writel(0x0f0e0d0c << 1, EPDC_HIST16_PARAM3);
+	}
 	__raw_writel(fb_data->working_buffer_phys, EPDC_WB_ADDR_TCE);
 
 	/* Disable clock */
@@ -1872,6 +1922,11 @@ static int mxc_epdc_fb_set_temperature(int temperature, struct fb_info *info)
 
 	/* Store temp index. Used later when configuring updates. */
 	mutex_lock(&fb_data->queue_mutex);
+	if (temperature == TEMP_USE_AMBIENT && of_machine_is_compatible("amazon,duet")) {
+		int c;
+		if (duet_max77696_display_temp(&c) == 0)
+			temperature = c;
+	}
 	fb_data->temp_index = mxc_epdc_fb_get_temp_index(fb_data, temperature);
 	mutex_unlock(&fb_data->queue_mutex);
 
@@ -2225,6 +2280,8 @@ static int epdc_process_update(struct update_data_list *upd_data_list,
 	 */
 	if (fb_data->epdc_fb_var.grayscale == GRAYSCALE_8BIT_INVERTED)
 		fb_data->pxp_conf.proc_data.lut_transform ^= PXP_LUT_INVERT;
+	if (duet_buf_pix_fmt == EPDC_FORMAT_BUF_PIXEL_FORMAT_P5N)
+		fb_data->pxp_conf.proc_data.lut_transform |= PXP_LUT_AA;
 
 	/* This is a blocking call, so upon return PxP tx should be done */
 	ret = pxp_process_update(fb_data, src_width, src_height,
@@ -2531,6 +2588,9 @@ static void epdc_submit_work_func(struct work_struct *work)
 		(EPDC_FLAG_ENABLE_INVERSION | EPDC_FLAG_USE_DITHERING_Y1 |
 		EPDC_FLAG_USE_DITHERING_Y4 | EPDC_FLAG_FORCE_MONOCHROME |
 		EPDC_FLAG_USE_CMAP) ? true : false;
+
+	if (of_machine_is_compatible("amazon,duet"))
+		is_transform = true;
 
 	if ((fb_data->epdc_fb_var.rotate == FB_ROTATE_UR) &&
 		(fb_data->epdc_fb_var.grayscale == GRAYSCALE_8BIT) &&
@@ -3209,13 +3269,39 @@ static int mxc_epdc_get_pwrdown_delay(struct fb_info *info)
 	return fb_data->pwrdown_delay;
 }
 
+struct mxcfb_android_info {
+	__u32 version, size, flags, mode_version, gc16_mode, rotate, xres, yres;
+	__u32 temperature_auto, mode_count, reserved[6];
+};
+#define MXCFB_GET_ANDROID_INFO _IOR('F', 0x80, struct mxcfb_android_info)
+
 static int mxc_epdc_fb_ioctl(struct fb_info *info, unsigned int cmd,
 			     unsigned long arg)
 {
+	struct mxc_epdc_fb_data *fb_data = info ? (struct mxc_epdc_fb_data *)info : g_fb_data;
 	void __user *argp = (void __user *)arg;
 	int ret = -EINVAL;
 
 	switch (cmd) {
+	case MXCFB_GET_ANDROID_INFO:
+	{
+		struct mxcfb_android_info st;
+		memset(&st, 0, sizeof(st));
+		if (!fb_data->hw_ready || !duet_wf_mode_version || !duet_waveform_mc)
+			return -EAGAIN;
+		st.version = 1;
+		st.size = sizeof(st);
+		st.flags = 3;
+		st.mode_version = duet_wf_mode_version;
+		st.gc16_mode = fb_data->wv_modes.mode_gc16;
+		st.rotate = info->var.rotate;
+		st.xres = info->var.xres;
+		st.yres = info->var.yres;
+		st.temperature_auto = TEMP_USE_AMBIENT;
+		st.mode_count = duet_waveform_mc;
+		ret = copy_to_user(argp, &st, sizeof(st)) ? -EFAULT : 0;
+		break;
+	}
 	case MXCFB_SET_WAVEFORM_MODES:
 		{
 			struct mxcfb_waveform_modes modes;
@@ -4292,16 +4378,33 @@ static void mxc_epdc_fb_fw_handler(const struct firmware *fw,
 	}
 
 	wv_file = (struct mxcfb_waveform_data_file *)fw->data;
+	if (fw->size > 0x10) {
+		u8 mv = fw->data[0x10];
+		duet_wf_mode_version = mv;
+		duet_waveform_mc = wv_file->wdh.mc + 1;
+		if ((wv_file->wdh.luts & 0x0c) == 0x04)
+			duet_buf_pix_fmt = EPDC_FORMAT_BUF_PIXEL_FORMAT_P5N;
+		else
+			duet_buf_pix_fmt = EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N;
+		if (mv == 0x20 || mv == 0x19 || mv == 0x18 || mv == 0x43) {
+			fb_data->wv_modes.mode_init = 0;
+			fb_data->wv_modes.mode_du = 1;
+			fb_data->wv_modes.mode_gc16 = 2;
+			fb_data->wv_modes.mode_gc4 = mv == 0x18 ? 2 : 7;
+			fb_data->wv_modes.mode_gc8 = 2;
+			fb_data->wv_modes.mode_gc32 = 2;
+		}
+	}
 
 	/* Get size and allocate temperature range table */
 	fb_data->trt_entries = wv_file->wdh.trc + 1;
-	fb_data->temp_range_bounds = kzalloc(fb_data->trt_entries, GFP_KERNEL);
+	fb_data->temp_range_bounds = kzalloc(fb_data->trt_entries + 1, GFP_KERNEL);
 
 	for (i = 0; i < fb_data->trt_entries; i++)
 		dev_dbg(fb_data->dev, "trt entry #%d = 0x%x\n", i, *((u8 *)&wv_file->data + i));
 
-	/* Copy TRT data */
-	memcpy(fb_data->temp_range_bounds, &wv_file->data, fb_data->trt_entries);
+	/* Copy TRT data (trt_entries + 1 bounds) */
+	memcpy(fb_data->temp_range_bounds, &wv_file->data, fb_data->trt_entries + 1);
 
 	/* Set default temperature index using TRT and room temp */
 	fb_data->temp_index = mxc_epdc_fb_get_temp_index(fb_data, DEFAULT_TEMP);
@@ -4551,12 +4654,16 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 
 	fb_data->dev = &pdev->dev;
 
+	if (duet_epdc_bpp)
+		fb_data->default_bpp = duet_epdc_bpp;
 	if (!fb_data->default_bpp)
 		fb_data->default_bpp = 16;
 
 	/* Set default (first defined mode) before searching for a match */
 	fb_data->cur_mode = &fb_data->pdata->epdc_mode[0];
 
+	if (of_machine_is_compatible("amazon,duet"))
+		panel_str = "EN060TC1";
 	if (panel_str)
 		for (i = 0; i < fb_data->pdata->num_modes; i++)
 			if (!strcmp(fb_data->pdata->epdc_mode[i].vmode->name,

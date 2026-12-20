@@ -450,6 +450,10 @@ static void __init imx6sl_clocks_init(struct device_node *ccm_node)
 	clk_set_parent(hws[IMX6SL_CLK_LCDIF_AXI_SEL]->clk,
 		       hws[IMX6SL_CLK_PLL2_PFD2]->clk);
 
+	/* Use PLL3_80M for UART so 3 Mbps Bluetooth UART3 is reachable */
+	clk_set_parent(hws[IMX6SL_CLK_UART_SEL]->clk,
+		       hws[IMX6SL_CLK_PLL3_80M]->clk);
+
 	imx_register_uart_clocks();
 }
 CLK_OF_DECLARE(imx6sl, "fsl,imx6sl-ccm", imx6sl_clocks_init);

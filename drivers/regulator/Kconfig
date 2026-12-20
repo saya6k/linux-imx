@@ -1764,4 +1764,12 @@ config REGULATOR_QCOM_LABIBB
 	  boost regulator and IBB can be used as a negative boost regulator
 	  for LCD display panel.
 
+config REGULATOR_DUET_MAX77696
+	tristate "Kindle Oasis MAX77696 bucks, LDOs and load switches"
+	depends on MFD_DUET_MAX77696
+
+config REGULATOR_DUET_MAX77696_EPD
+	tristate "Kindle Oasis MAX77696 EPD power (probe)"
+	depends on MFD_DUET_MAX77696
+
 endif

@@ -1,0 +1,533 @@
+/*
+ * Kindle Oasis 1 (Lab126 Wario/duet) on Linux 4.9: handoff probe.
+ * UART1 console, USB OTG1 as a gadget, watchdog, I2C1 (MAX77696: the init puts
+ * back what the handoff leaves at suspend values, and its EPD block powers the
+ * panel), and the EPDC.  Other pins stay as the stock kernel left them, the rest
+ * of the MAX77696 has no driver yet, and the stock system runs VDDARM/VDDSOC in LDO bypass
+ * (board-mx6sl_wario.c sets LDO_MODE_BYPASSED), so nothing here may change a
+ * CPU or bus voltage or frequency: no OPP table for cpufreq, no busfreq node.
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include "imx6sl.dtsi"
+
+/ {
+	model = "Amazon Kindle Oasis (duet)";
+	compatible = "amazon,duet", "fsl,imx6sl";
+
+	chosen {
+		stdout-path = &uart1;
+	};
+
+	/* The touch shim (cyttsp4-duet.c) finds I2C2 as i2c1. */
+	aliases {
+		i2c0 = &i2c1;
+		i2c1 = &i2c2;
+		i2c2 = &i2c3;
+	};
+
+	/*
+	 * The page-turn keys (readom 1058): GPIO5_14 up, GPIO5_11 down, active
+	 * low, the stock gpiokey.ko's name and debounce times.
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+		label = "gpiokey";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_page_keys>;
+
+		page-up {
+			label = "gpiokey-pgup";
+			gpios = <&gpio5 14 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_PAGEUP>;
+			debounce-interval = <24>;
+			wakeup-source;
+		};
+
+		page-down {
+			label = "gpiokey-pgdn";
+			gpios = <&gpio5 11 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_PAGEDOWN>;
+			debounce-interval = <40>;
+			wakeup-source;
+		};
+	};
+
+	/*
+	 * Broadcom BCM4343W Bluetooth rfkill (BT_REG_ON GPIO2_19 active high,
+	 * BT_DEV_WAKE GPIO5_13 active low as in stock bt_pwr_ctrl.c).
+	 */
+	bt-rfkill {
+		compatible = "amazon,duet-bt-rfkill";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_bt>;
+		reset-gpios = <&gpio2 19 GPIO_ACTIVE_HIGH>;
+		wake-gpios = <&gpio5 13 GPIO_ACTIVE_LOW>;
+	};
+
+	/*
+	 * Kindle Oasis battery cover ("soda"): bit-banged I2C to SN27741 fuel
+	 * gauge (0x55) and SMB1358 charger (0x1b), plus external USB detect.
+	 */
+	soda {
+		compatible = "amazon,duet-soda";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_soda>;
+		scl-gpios = <&gpio2 7 GPIO_ACTIVE_HIGH>;
+		sda-gpios = <&gpio2 8 GPIO_ACTIVE_HIGH>;
+		otg-sw-gpios = <&gpio2 9 GPIO_ACTIVE_HIGH>;
+		boost-gpios = <&gpio2 12 GPIO_ACTIVE_HIGH>;
+		sda-pu-gpios = <&gpio2 14 GPIO_ACTIVE_HIGH>;
+		vbus-en-gpios = <&gpio4 16 GPIO_ACTIVE_HIGH>;
+		ext-chg-gpios = <&gpio5 15 GPIO_ACTIVE_LOW>;
+	};
+
+	/*
+	 * Cover (Hall sensor) on GPIO4_7: on boards after HVT1 high means a cover
+	 * is on (stock gpio_hallsensor_detect). SW_LID, as readom 0201 reports it.
+	 */
+	hall {
+		compatible = "gpio-keys";
+		label = "wario_hall";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_hall>;
+
+		cover {
+			label = "hall sensor";
+			gpios = <&gpio4 7 GPIO_ACTIVE_HIGH>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			debounce-interval = <20>;
+			wakeup-source;
+		};
+	};
+
+	/* Replaced by the stock U-Boot's ATAG_MEM tags (ARM_ATAG_DTB_COMPAT). */
+	memory {
+		device_type = "memory";
+		reg = <0x80000000 0x1f000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		linux,cma {
+			size = <0x2000000>;
+		};
+
+		/*
+		 * Where the stock kernel keeps its printk ring (log_pos_goal=0x8fff0000,
+		 * 32 KiB): after a reset it copies the old contents to /proc/printkbuf,
+		 * which the launcher saves as previous-kernel.txt. The console zone is
+		 * plain text, so this kernel's log comes back the same way.
+		 */
+		ramoops@8fff0000 {
+			compatible = "ramoops";
+			reg = <0x8fff0000 0x8000>;
+			console-size = <0x8000>;
+		};
+	};
+
+	soc {
+		/delete-node/ busfreq;
+	};
+
+	/*
+	 * BCM4343W on USDHC3: WL_REG_ON is GPIO2_15 (LCD_CLK pad), high = on
+	 * (stock mx6_wario_gpio.c brcm_gpio_wifi_power_enable).
+	 */
+	wifi_pwrseq: wifi-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_wifi_ctrl>;
+		reset-gpios = <&gpio2 15 GPIO_ACTIVE_LOW>;
+		post-power-on-delay-ms = <200>;
+	};
+
+	/* The EPDC driver asks for V3P3; on the Oasis nothing switches it. */
+	epd_v3p3: regulator-epd-v3p3 {
+		compatible = "regulator-fixed";
+		regulator-name = "V3P3";
+	};
+};
+
+&epdc {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_epdc>;
+	V3P3-supply = <&epd_v3p3>;
+	DISPLAY-supply = <&epd_display>;
+	VCOM-supply = <&epd_vcom>;
+	status = "okay";
+};
+
+&pxp {
+	status = "okay";
+};
+
+&iomuxc {
+	duet {
+		/* 0x80000000: keep the pad settings the stock kernel programmed. */
+		pinctrl_epdc: epdcgrp {
+			fsl,pins = <
+				MX6SL_PAD_EPDC_D0__EPDC_DATA00 0x80000000
+				MX6SL_PAD_EPDC_D1__EPDC_DATA01 0x80000000
+				MX6SL_PAD_EPDC_D2__EPDC_DATA02 0x80000000
+				MX6SL_PAD_EPDC_D3__EPDC_DATA03 0x80000000
+				MX6SL_PAD_EPDC_D4__EPDC_DATA04 0x80000000
+				MX6SL_PAD_EPDC_D5__EPDC_DATA05 0x80000000
+				MX6SL_PAD_EPDC_D6__EPDC_DATA06 0x80000000
+				MX6SL_PAD_EPDC_D7__EPDC_DATA07 0x80000000
+				MX6SL_PAD_EPDC_GDCLK__EPDC_GDCLK 0x80000000
+				MX6SL_PAD_EPDC_GDSP__EPDC_GDSP 0x80000000
+				MX6SL_PAD_EPDC_GDOE__EPDC_GDOE 0x80000000
+				MX6SL_PAD_EPDC_SDCLK__EPDC_SDCLK_P 0x80000000
+				MX6SL_PAD_EPDC_SDOE__EPDC_SDOE 0x80000000
+				MX6SL_PAD_EPDC_SDLE__EPDC_SDLE 0x80000000
+				MX6SL_PAD_EPDC_SDCE0__EPDC_SDCE0 0x80000000
+			>;
+		};
+
+		pinctrl_pmic_irq: pmicirqgrp {
+			fsl,pins = <
+				MX6SL_PAD_FEC_MDIO__GPIO4_IO20 0x80000000
+			>;
+		};
+
+		pinctrl_wifi_ctrl: wifictrlgrp {
+			fsl,pins = <
+				MX6SL_PAD_LCD_CLK__GPIO2_IO15 0x80000000	/* WL_REG_ON */
+				MX6SL_PAD_KEY_ROW3__GPIO3_IO31 0x80000000	/* WIFI_WAKE_ON_LAN_B */
+			>;
+		};
+
+		/* eMMC, 8 bits, pads as stock left them. */
+		pinctrl_usdhc2: usdhc2grp {
+			fsl,pins = <
+				MX6SL_PAD_SD2_CLK__SD2_CLK 0x80000000
+				MX6SL_PAD_SD2_CMD__SD2_CMD 0x80000000
+				MX6SL_PAD_SD2_DAT0__SD2_DATA0 0x80000000
+				MX6SL_PAD_SD2_DAT1__SD2_DATA1 0x80000000
+				MX6SL_PAD_SD2_DAT2__SD2_DATA2 0x80000000
+				MX6SL_PAD_SD2_DAT3__SD2_DATA3 0x80000000
+				MX6SL_PAD_SD2_DAT4__SD2_DATA4 0x80000000
+				MX6SL_PAD_SD2_DAT5__SD2_DATA5 0x80000000
+				MX6SL_PAD_SD2_DAT6__SD2_DATA6 0x80000000
+				MX6SL_PAD_SD2_DAT7__SD2_DATA7 0x80000000
+			>;
+		};
+
+		/* SDIO at 1.8 V as stock set it up (ESDHC_ALWAYS_18V). */
+		pinctrl_usdhc3: usdhc3grp {
+			fsl,pins = <
+				MX6SL_PAD_SD3_CLK__SD3_CLK 0x80000000
+				MX6SL_PAD_SD3_CMD__SD3_CMD 0x80000000
+				MX6SL_PAD_SD3_DAT0__SD3_DATA0 0x80000000
+				MX6SL_PAD_SD3_DAT1__SD3_DATA1 0x80000000
+				MX6SL_PAD_SD3_DAT2__SD3_DATA2 0x80000000
+				MX6SL_PAD_SD3_DAT3__SD3_DATA3 0x80000000
+			>;
+		};
+
+		pinctrl_page_keys: pagekeysgrp {
+			fsl,pins = <
+				MX6SL_PAD_SD1_CMD__GPIO5_IO14 0x80000000
+				MX6SL_PAD_SD1_DAT0__GPIO5_IO11 0x80000000
+			>;
+		};
+
+		pinctrl_hall: hallgrp {
+			fsl,pins = <
+				MX6SL_PAD_KEY_ROW7__GPIO4_IO07 0x80000000
+			>;
+		};
+
+		/* 0xc0000000: SION as stock set it, pad settings left alone. */
+		pinctrl_i2c2: i2c2grp {
+			fsl,pins = <
+				MX6SL_PAD_I2C2_SCL__I2C2_SCL 0xc0000000
+				MX6SL_PAD_I2C2_SDA__I2C2_SDA 0xc0000000
+				MX6SL_PAD_KEY_ROW5__GPIO4_IO03 0x80000000	/* TOUCH_INTB */
+				MX6SL_PAD_KEY_ROW6__GPIO4_IO05 0x80000000	/* TOUCH_RST */
+			>;
+		};
+
+		/* Stock routes I2C3 to the EPDC_SDCE2/3 pads (ALT1). */
+		pinctrl_i2c3: i2c3grp {
+			fsl,pins = <
+				MX6SL_PAD_EPDC_SDCE2__I2C3_SCL 0xc0000000
+				MX6SL_PAD_EPDC_SDCE3__I2C3_SDA 0xc0000000
+			>;
+		};
+
+		pinctrl_accel: accelgrp {
+			fsl,pins = <
+				MX6SL_PAD_KEY_COL6__GPIO4_IO04 0x80000000	/* ACCINT1 */
+			>;
+		};
+
+		pinctrl_epd_pok: epdpokgrp {
+			fsl,pins = <
+				MX6SL_PAD_EPDC_PWRSTAT__GPIO2_IO13 0x80000000
+			>;
+		};
+
+		/* Broadcom BCM4343W Bluetooth on UART3 (stock uart3_iomux_config.c). */
+		pinctrl_uart3: uart3grp {
+			fsl,pins = <
+				MX6SL_PAD_EPDC_VCOM0__UART3_RX_DATA 0x1b0b1
+				MX6SL_PAD_EPDC_VCOM1__UART3_TX_DATA 0x1b0b1
+				MX6SL_PAD_EPDC_BDR0__UART3_RTS_B 0x1b0b1
+				MX6SL_PAD_EPDC_BDR1__UART3_CTS_B 0x1b0b1
+			>;
+		};
+
+		pinctrl_bt: btgrp {
+			fsl,pins = <
+				MX6SL_PAD_LCD_RESET__GPIO2_IO19 0x80000000	/* BT_REG_ON */
+				MX6SL_PAD_SD1_DAT2__GPIO5_IO13 0x80000000	/* BT_DEV_WAKE */
+				MX6SL_PAD_KEY_ROW2__GPIO3_IO29 0x80000000	/* BT_HOST_WAKE */
+			>;
+		};
+
+		/* Battery cover ("soda") GPIOs: keep stock pad defaults (SDA/PU switched in driver). */
+		pinctrl_soda: sodagrp {
+			fsl,pins = <
+				MX6SL_PAD_EPDC_PWRCTRL0__GPIO2_IO07 0x80000000	/* SODA_I2C_SCL */
+				MX6SL_PAD_EPDC_PWRCTRL1__GPIO2_IO08 0x80000000	/* SODA_I2C_SDA / DOCK_IRQ */
+				MX6SL_PAD_EPDC_PWRCTRL2__GPIO2_IO09 0x80000000	/* SODA_OTG_SW */
+				MX6SL_PAD_EPDC_PWRINT__GPIO2_IO12 0x80000000	/* SODA_BOOST */
+				MX6SL_PAD_EPDC_PWRWAKEUP__GPIO2_IO14 0x80000000	/* SODA_I2C_SDA_PU */
+				MX6SL_PAD_FEC_TXD1__GPIO4_IO16 0x80000000	/* SODA_VBUS_ENABLE */
+				MX6SL_PAD_SD1_CLK__GPIO5_IO15 0x80000000	/* SODA_CHG_DET_L */
+			>;
+		};
+	};
+};
+
+/*
+ * LDO bypass, as stock: VDDARM and VDDSOC come straight from MAX77696 BUCK1
+ * and BUCK2, so cpufreq sets those.  The stock mx6sl_cpu_op_1G table.
+ */
+&cpu0 {
+	operating-points = <
+		/* kHz    uV */
+		996000  1250000
+		396000   950000
+	>;
+	fsl,soc-operating-points = <
+		/* ARM kHz  SOC uV */
+		996000      1200000
+		396000      1150000
+	>;
+	arm-supply = <&sw1_vddcore>;
+	soc-supply = <&sw2_vddsoc>;
+};
+
+&uart1 {
+	status = "okay";
+};
+
+&uart3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_uart3>;
+	assigned-clocks = <&clks IMX6SL_CLK_UART_SEL>;
+	assigned-clock-parents = <&clks IMX6SL_CLK_PLL3_80M>;
+	fsl,uart-has-rtscts;
+	status = "okay";
+};
+
+/* The MAX77696 at 0x3C: the probe's init puts back the three registers the
+ * stock suspend path leaves at their suspend values (boot/handoff-init). */
+&i2c1 {
+	clock-frequency = <100000>;
+	status = "okay";
+
+	pmic: pmic@3c {
+		compatible = "maxim,max77696";
+		reg = <0x3c>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_pmic_irq>;
+		interrupt-parent = <&gpio4>;
+		interrupts = <20 IRQ_TYPE_LEVEL_LOW>;	/* FEC_MDIO, the stock "PMIC IRQ" */
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		system-power-controller;
+
+		/*
+		 * Only rails the kernel has a reason to touch are described; the
+		 * rest register with no constraints and stay as the stock system
+		 * and the handoff left them.  Voltages from the stock board file
+		 * and cpu_op-mx6.c (mx6sl_cpu_op_1G).
+		 */
+		regulators {
+			sw1_vddcore: buck1 {
+				regulator-name = "SW1_VDDCORE";
+				regulator-min-microvolt = <950000>;
+				regulator-max-microvolt = <1250000>;
+				regulator-always-on;
+				regulator-boot-on;
+			};
+			sw2_vddsoc: buck2 {
+				regulator-name = "SW2_VDDSOC";
+				regulator-min-microvolt = <1150000>;
+				regulator-max-microvolt = <1200000>;
+				regulator-always-on;
+				regulator-boot-on;
+			};
+			usb_gadget_phy: ldo2 {
+				regulator-name = "USB_GADGET_PHY";
+				regulator-always-on;
+			};
+			disp_gated: lsw1 {
+				regulator-name = "DISP_GATED";
+				regulator-always-on;
+			};
+			/*
+			 * Touch controller supplies (stock LSW2/LSW3 consumers). The stock
+			 * suspend path the handoff came through leaves them off, and the
+			 * controller does not answer on I2C until both are on.
+			 */
+			touch_vddd: lsw2 {
+				regulator-name = "TOUCH_VDDD";
+				regulator-always-on;
+			};
+			touch_vdda: lsw3 {
+				regulator-name = "TOUCH_VDDA";
+				regulator-always-on;
+			};
+		};
+
+		epd {
+			compatible = "amazon,duet-max77696-epd";
+			pinctrl-names = "default";
+			pinctrl-0 = <&pinctrl_epd_pok>;
+			pwrgood-gpios = <&gpio2 13 GPIO_ACTIVE_HIGH>;
+
+			regulators {
+				epd_display: DISPLAY {
+					regulator-name = "DISPLAY";
+				};
+				epd_vcom: VCOM {
+					regulator-name = "VCOM";
+				};
+			};
+		};
+	};
+
+	/* The MAX77696's other I2C functions. */
+	fuel-gauge@34 {
+		compatible = "maxim,max17047";
+		reg = <0x34>;
+	};
+
+	uic@35 {
+		compatible = "maxim,max77696-uic";
+		reg = <0x35>;
+		fsl,anatop = <&anatop>;
+	};
+
+	rtc@68 {
+		compatible = "maxim,max77696-rtc";
+		reg = <0x68>;
+		interrupt-parent = <&pmic>;
+		interrupts = <3 IRQ_TYPE_NONE>;
+	};
+};
+
+/*
+ * Touch: Cypress Gen4 at 0x24, registered with its platform data by
+ * cyttsp4-duet.c (no device-tree binding in the mainline driver).
+ */
+&i2c2 {
+	clock-frequency = <350000>;	/* stock mx6_arm2_i2c1_data */
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_i2c2>;
+	status = "okay";
+};
+
+/* Accelerometer: Bosch BMA222E (chip ID 0xF8 read on this Oasis) at 0x18, INT1 on GPIO4_4. */
+&i2c3 {
+	clock-frequency = <350000>;	/* stock mx6_arm2_i2c2_data */
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_i2c3>;
+	status = "okay";
+
+	accelerometer@18 {
+		compatible = "bosch,bma222e";
+		reg = <0x18>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_accel>;
+		interrupt-parent = <&gpio4>;
+		interrupts = <4 IRQ_TYPE_EDGE_RISING>;
+	};
+};
+
+/* As the E70Q10 tree has it ("otg"): with "peripheral" the controller bound
+ * but never answered the host on this board (probe of 2026-12-03). */
+&usbotg1 {
+	dr_mode = "otg";
+	disable-over-current;
+	status = "okay";
+};
+
+/*
+ * The eMMC (stock mx6_arm2_sd2_data: always present, 8 bits). It holds the
+ * Kindle system: nothing here writes to it except through the files on the
+ * user store that the Android preinit maps.
+ */
+&usdhc2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_usdhc2>;
+	bus-width = <8>;
+	non-removable;
+	no-1-8-v;
+	keep-power-in-suspend;
+	status = "okay";
+};
+
+&usdhc3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_usdhc3>;
+	bus-width = <4>;
+	non-removable;
+	keep-power-in-suspend;
+	mmc-pwrseq = <&wifi_pwrseq>;
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	/* Out-of-band interrupt: GPIO3_31, active-high level (backports 0004). */
+	brcmf: wifi@1 {
+		compatible = "brcm,bcm4329-fmac";
+		reg = <1>;
+		interrupt-parent = <&gpio3>;
+		interrupts = <31 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "host-wake";
+	};
+};
+
+&wdog1 {
+	status = "okay";
+};
+
+/* The MAX77696 RTC keeps the time (and is rtc0). */
+&snvs_rtc {
+	status = "disabled";
+};
+
+/* Stock power-off goes through the MAX77696, not SNVS PMIC_ON_REQ. */
+&snvs_poweroff {
+	status = "disabled";
+};
+
+&gpu_2d {
+	status = "disabled";
+};
+
+&gpu_vg {
+	status = "disabled";
+};

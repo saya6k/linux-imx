@@ -209,3 +209,6 @@ obj-$(CONFIG_REGULATOR_WM8400) += wm8400-regulator.o
 obj-$(CONFIG_REGULATOR_WM8994) += wm8994-regulator.o
 
 ccflags-$(CONFIG_REGULATOR_DEBUG) += -DDEBUG
+
+obj-$(CONFIG_REGULATOR_DUET_MAX77696_EPD) += max77696-epd-duet.o
+obj-$(CONFIG_REGULATOR_DUET_MAX77696) += max77696-duet-regulator.o

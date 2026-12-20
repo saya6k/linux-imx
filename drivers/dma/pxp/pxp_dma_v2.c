@@ -757,6 +757,21 @@ static void pxp_set_lut(struct pxps *pxp)
 	if (lut_op == PXP_LUT_NONE) {
 		__raw_writel(BM_PXP_LUT_CTRL_BYPASS,
 			     pxp->base + HW_PXP_LUT_CTRL);
+	} else if (lut_op == PXP_LUT_AA) {
+		/* 5-bit P5N waveform path: quantize Y8 into upper nibble */
+		__raw_writel(BF_PXP_LUT_CTRL_LOOKUP_MODE
+				(BV_PXP_LUT_CTRL_LOOKUP_MODE__DIRECT_Y8) |
+				BF_PXP_LUT_CTRL_OUT_MODE
+				(BV_PXP_LUT_CTRL_OUT_MODE__Y8),
+				pxp->base + HW_PXP_LUT_CTRL);
+		__raw_writel(0, pxp->base + HW_PXP_LUT_ADDR);
+		for (pix_val = 0; pix_val < 256; pix_val += 4) {
+			reg_val = (((pix_val + 3) & 0xF0) << 24) |
+				  (((pix_val + 2) & 0xF0) << 16) |
+				  (((pix_val + 1) & 0xF0) << 8) |
+				  ((pix_val + 0) & 0xF0);
+			__raw_writel(reg_val, pxp->base + HW_PXP_LUT_DATA);
+		}
 	} else if (((lut_op & PXP_LUT_INVERT) != 0)
 		&& ((lut_op & PXP_LUT_BLACK_WHITE) != 0)) {
 		/* Fill out LUT table with inverted monochromized values */
@@ -778,6 +793,7 @@ static void pxp_set_lut(struct pxps *pxp)
 					cmap[pix_val + i] : pix_val + i;
 				entry[i] = (entry_src < 0x80) ? 0xFF : 0x00;
 			}
+			if (lut_op & PXP_LUT_AA) { for (i = 0; i < 4; i++) entry[i] &= 0xF0; }
 			reg_val = (entry[3] << 24) | (entry[2] << 16) |
 				(entry[1] << 8) | entry[0];
 			__raw_writel(reg_val, pxp->base + HW_PXP_LUT_DATA);
@@ -802,6 +818,7 @@ static void pxp_set_lut(struct pxps *pxp)
 					cmap[pix_val + i] : pix_val + i;
 				entry[i] = ~entry_src & 0xFF;
 			}
+			if (lut_op & PXP_LUT_AA) { for (i = 0; i < 4; i++) entry[i] &= 0xF0; }
 			reg_val = (entry[3] << 24) | (entry[2] << 16) |
 				(entry[1] << 8) | entry[0];
 			__raw_writel(reg_val, pxp->base + HW_PXP_LUT_DATA);
@@ -826,6 +843,7 @@ static void pxp_set_lut(struct pxps *pxp)
 					cmap[pix_val + i] : pix_val + i;
 				entry[i] = (entry_src < 0x80) ? 0x00 : 0xFF;
 			}
+			if (lut_op & PXP_LUT_AA) { for (i = 0; i < 4; i++) entry[i] &= 0xF0; }
 			reg_val = (entry[3] << 24) | (entry[2] << 16) |
 				(entry[1] << 8) | entry[0];
 			__raw_writel(reg_val, pxp->base + HW_PXP_LUT_DATA);
@@ -847,6 +865,7 @@ static void pxp_set_lut(struct pxps *pxp)
 		for (pix_val = 0; pix_val < 256; pix_val += 4) {
 			for (i = 0; i < 4; i++)
 				entry[i] = cmap[pix_val + i];
+			if (lut_op & PXP_LUT_AA) { for (i = 0; i < 4; i++) entry[i] &= 0xF0; }
 			reg_val = (entry[3] << 24) | (entry[2] << 16) |
 				(entry[1] << 8) | entry[0];
 			__raw_writel(reg_val, pxp->base + HW_PXP_LUT_DATA);
@@ -1292,6 +1311,8 @@ static irqreturn_t pxp_irq(int irq, void *dev_id)
 	 * the PXP block to its default state.
 	 */
 	pxp_soft_reset(pxp);
+	/* SFTRST resets the hardware LUT to bypass; keep cached state in sync. */
+	pxp->lut_state = PXP_LUT_NONE;
 
 	spin_lock_irqsave(&pxp->lock, flags);
 
@@ -1313,10 +1334,10 @@ static irqreturn_t pxp_irq(int irq, void *dev_id)
 	/* Send histogram status back to caller */
 	desc->hist_status = hist_status;
 
+	pxp_chan->status = PXP_CHANNEL_INITIALIZED;
+
 	if ((desc->txd.flags & DMA_PREP_INTERRUPT) && callback)
 		callback(callback_param);
-
-	pxp_chan->status = PXP_CHANNEL_INITIALIZED;
 
 	list_for_each_entry_safe(child, _child, &desc->tx_list, list) {
 		list_del_init(&child->list);
@@ -1657,11 +1678,14 @@ static int pxp_dispatch_thread(void *argv)
 		spin_unlock_irqrestore(&pxp->lock, flags);
 		init_completion(&pxp->complete);
 		pxpdma_dostart_work(pxp);
-		ret = wait_for_completion_timeout(&pxp->complete, 2 * HZ);
-		if (ret == 0) {
-			printk(KERN_EMERG "%s: task is timeout\n\n", __func__);
+		do {
+			ret = wait_for_completion_timeout(&pxp->complete, 2 * HZ);
+			if (!ret)
+				pr_err_ratelimited("%s: PxP task still active after 2 seconds\n",
+						   __func__);
+		} while (!ret && !kthread_should_stop());
+		if (kthread_should_stop())
 			break;
-		}
 	}
 
 	return 0;
@@ -1784,6 +1808,7 @@ static int pxp_suspend(struct device *dev)
 		;
 
 	__raw_writel(BM_PXP_CTRL_SFTRST, pxp->base + HW_PXP_CTRL);
+	pxp->lut_state = PXP_LUT_NONE;
 	pxp_clk_disable(pxp);
 
 	return 0;
@@ -1796,6 +1821,8 @@ static int pxp_resume(struct device *dev)
 	pxp_clk_enable(pxp);
 	/* Pull PxP out of reset */
 	__raw_writel(0, pxp->base + HW_PXP_CTRL);
+	pxp->lut_state = PXP_LUT_NONE;
+	__raw_writel(~0U, pxp->base + HW_PXP_OUT_AS_ULC);
 	pxp_clk_disable(pxp);
 
 	return 0;

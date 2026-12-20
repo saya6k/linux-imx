@@ -298,3 +298,8 @@ obj-$(CONFIG_MFD_ATC260X_I2C)	+= atc260x-i2c.o
 
 obj-$(CONFIG_MFD_RSMU_I2C)	+= rsmu_i2c.o rsmu_core.o
 obj-$(CONFIG_MFD_RSMU_SPI)	+= rsmu_spi.o rsmu_core.o
+
+obj-$(CONFIG_MFD_DUET_MAX77696) += max77696-duet-core.o
+obj-$(CONFIG_DUET_MAX77696_CELLS) += max77696-duet-cells.o
+obj-$(CONFIG_DUET_MAX77696_I2C) += max77696-duet-i2c.o
+obj-$(CONFIG_DUET_MAX77696_ADC) += max77696-duet-adc.o

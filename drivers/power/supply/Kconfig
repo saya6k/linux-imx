@@ -1026,4 +1026,11 @@ config FUEL_GAUGE_MM8013
 	  the state of charge, temperature, cycle count, actual and design
 	  capacity, etc.
 
+config POWER_SODA_DUET
+	bool "Kindle Oasis battery cover (soda) support"
+	depends on I2C && I2C_ALGOBIT && POWER_SUPPLY
+	default n
+	help
+	  Support for the Kindle Oasis 1 detachable battery cover.
+
 endif # POWER_SUPPLY
