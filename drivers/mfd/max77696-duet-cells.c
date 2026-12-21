@@ -20,6 +20,7 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeirq.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 
@@ -32,6 +33,7 @@
 #define GLBL_IRQ	BIT(0)	/* GLBLINTM bit 0 gates the PMIC's IRQ output as a whole */
 
 struct onkey {
+	struct device *dev;
 	struct regmap *map;
 	struct input_dev *input;
 };
@@ -44,7 +46,16 @@ static irqreturn_t onkey_irq(int irq, void *data)
 	regmap_read(k->map, GLBLINT, &ints);	/* read clears */
 	regmap_read(k->map, GLBLSTAT, &stat);
 	if (ints & (EN0_R | EN0_F)) {
-		input_report_key(k->input, KEY_POWER, !!(stat & EN0_S));
+		bool down = stat & EN0_S;
+
+		/* let Android read the key before it suspends again */
+		pm_wakeup_event(k->dev, 500);
+		/* a press that woke the board is often over by the time this runs */
+		if (!down && (ints & EN0_R) && (ints & EN0_F)) {
+			input_report_key(k->input, KEY_POWER, 1);
+			input_sync(k->input);
+		}
+		input_report_key(k->input, KEY_POWER, down);
 		input_sync(k->input);
 	}
 	return IRQ_HANDLED;
@@ -58,6 +69,7 @@ static int onkey_probe(struct platform_device *pdev)
 
 	if (!k)
 		return -ENOMEM;
+	k->dev = &pdev->dev;
 	k->map = dev_get_regmap(pdev->dev.parent, NULL);
 	irq = platform_get_irq_byname(pdev, "topsys");
 	if (!k->map || irq < 0)
@@ -78,6 +90,9 @@ static int onkey_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	device_init_wakeup(&pdev->dev, true);
+	ret = dev_pm_set_wake_irq(&pdev->dev, irq);
+	if (ret)
+		dev_warn(&pdev->dev, "no wake irq: %d\n", ret);
 	dev_info(&pdev->dev, "power key on irq %d\n", irq);
 	return 0;
 }
