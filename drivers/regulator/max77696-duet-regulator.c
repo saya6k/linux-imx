@@ -11,6 +11,12 @@
  * flexible power sequencer may hold it in a low-power mode, and the regulator
  * core must not "enable" (rewrite) a rail it only misread as off.
  *
+ * Suspend: deep sleep asserts PMIC_STBY_REQ, and the sequencer then drops
+ * BUCK1 (VDDARM), which sits in FPS2 at power-up slot 3 with the longest slot
+ * time (TFPS 7); left so, deep sleep here never came back (the board reset).
+ * Lab126's max77696_buck_suspend() moves BUCK1 to slot 0 and TFPS 0 for the
+ * length of a suspend; do the same.
+ *
  * Licensed under the GPL-2.
  */
 #include <linux/module.h>
@@ -19,6 +25,18 @@
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/of_regulator.h>
+#include <linux/suspend.h>
+
+#define MAX77696_CNFG_FPS2	0x82
+#define MAX77696_FPSBUCK1	0x8c
+/* FPSBUCK: SRC bits 7:6 (2 = FPS2), PU slot bits 5:3, PD slot bits 2:0 */
+#define MAX77696_FPSBUCK1_SUSPEND	((2 << 6) | (0 << 3) | 7)
+
+struct max77696_regulator {
+	struct regmap *map;
+	unsigned int fpsbuck1, cnfg_fps2;
+	bool fps_patched;
+};
 
 static int max77696_is_enabled(struct regulator_dev *rdev)
 {
@@ -93,10 +111,16 @@ static int max77696_regulator_probe(struct platform_device *pdev)
 {
 	struct regulator_config config = { };
 	struct regmap *map = dev_get_regmap(pdev->dev.parent, NULL);
+	struct max77696_regulator *priv;
 	int i;
 
 	if (!map)
 		return -ENODEV;
+	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+	priv->map = map;
+	platform_set_drvdata(pdev, priv);
 	config.dev = pdev->dev.parent;
 	config.regmap = map;
 	for (i = 0; i < ARRAY_SIZE(max77696_regulators); i++) {
@@ -111,8 +135,60 @@ static int max77696_regulator_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int max77696_regulator_suspend(struct device *dev)
+{
+	struct max77696_regulator *priv = dev_get_drvdata(dev);
+	int ret;
+
+	/* only deep sleep asserts PMIC_STBY_REQ */
+	if (pm_suspend_target_state != PM_SUSPEND_MEM)
+		return 0;
+
+	ret = regmap_read(priv->map, MAX77696_FPSBUCK1, &priv->fpsbuck1);
+	if (!ret)
+		ret = regmap_read(priv->map, MAX77696_CNFG_FPS2, &priv->cnfg_fps2);
+	if (!ret)
+		ret = regmap_write(priv->map, MAX77696_FPSBUCK1,
+				   MAX77696_FPSBUCK1_SUSPEND);
+	if (ret)
+		goto err;
+	ret = regmap_write(priv->map, MAX77696_CNFG_FPS2, 0);
+	if (ret) {
+		/* no resume follows a failed suspend */
+		regmap_write(priv->map, MAX77696_FPSBUCK1, priv->fpsbuck1);
+		goto err;
+	}
+	priv->fps_patched = true;
+	return 0;
+err:
+	dev_err(dev, "FPS setup for suspend: %d\n", ret);
+	return ret;
+}
+
+static int max77696_regulator_resume(struct device *dev)
+{
+	struct max77696_regulator *priv = dev_get_drvdata(dev);
+	int ret, ret2;
+
+	if (!priv->fps_patched)
+		return 0;
+	priv->fps_patched = false;
+	ret = regmap_write(priv->map, MAX77696_FPSBUCK1, priv->fpsbuck1);
+	ret2 = regmap_write(priv->map, MAX77696_CNFG_FPS2, priv->cnfg_fps2);
+	if (ret || ret2)
+		dev_err(dev, "FPS restore after suspend: %d %d\n", ret, ret2);
+	return ret ? ret : ret2;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(max77696_regulator_pm,
+				max77696_regulator_suspend,
+				max77696_regulator_resume);
+
 static struct platform_driver max77696_regulator_driver = {
-	.driver = { .name = "max77696-regulator" },
+	.driver = {
+		.name = "max77696-regulator",
+		.pm = pm_sleep_ptr(&max77696_regulator_pm),
+	},
 	.probe = max77696_regulator_probe,
 };
 
