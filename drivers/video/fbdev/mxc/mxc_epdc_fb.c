@@ -5270,14 +5270,14 @@ static void mxc_epdc_fb_remove(struct platform_device *pdev)
 static int mxc_epdc_fb_suspend(struct device *dev)
 {
 	struct mxc_epdc_fb_data *data = dev_get_drvdata(dev);
+	int pwrdown_delay = data->pwrdown_delay;
 	int ret;
 
 	data->pwrdown_delay = FB_POWERDOWN_DISABLE;
 	ret = mxc_epdc_fb_blank(FB_BLANK_POWERDOWN, &data->info);
-	if (ret)
-		goto out;
+	/* left at FB_POWERDOWN_DISABLE, the panel rails would stay up after every update */
+	data->pwrdown_delay = pwrdown_delay;
 
-out:
 	return ret;
 }
 
