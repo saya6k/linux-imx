@@ -316,11 +316,13 @@
 	operating-points = <
 		/* kHz    uV */
 		996000  1250000
+		792000  1150000
 		396000   950000
 	>;
 	fsl,soc-operating-points = <
 		/* ARM kHz  SOC uV */
 		996000      1200000
+		792000      1150000
 		396000      1150000
 	>;
 	arm-supply = <&sw1_vddcore>;
