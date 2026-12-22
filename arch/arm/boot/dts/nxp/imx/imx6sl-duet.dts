@@ -424,6 +424,14 @@
 	fuel-gauge@34 {
 		compatible = "maxim,max17047";
 		reg = <0x34>;
+		/*
+		 * 10 mOhm sense resistor (stock FullCAP 0x01ef reads 247 mAh, 0.5 mAh
+		 * per LSB). Without it the driver assumes no current sense and writes
+		 * CGAIN=0, MiscCFG and LearnCFG, which the gauge keeps across the reboot
+		 * back to KindleOS: it then sees 0 mA, holds the level near 100% and
+		 * powers off at the 3.40 V alert instead.
+		 */
+		maxim,rsns-microohm = <10000>;
 	};
 
 	uic@35 {
