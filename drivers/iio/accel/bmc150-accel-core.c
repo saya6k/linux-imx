@@ -818,12 +818,25 @@ static int bmc150_accel_write_event_config(struct iio_dev *indio_dev,
 
 	mutex_lock(&data->mutex);
 
+	/*
+	 * Wait for motion in low-power mode, waking every 25 ms to compare:
+	 * about 10 uA instead of 130. Data stays readable in it, but register
+	 * writes must be 450 us apart, so leave it before changing anything.
+	 */
+	if (!state) {
+		bmc150_accel_set_mode(data, BMC150_ACCEL_SLEEP_MODE_NORMAL, 0);
+		usleep_range(500, 1000);
+	}
+
 	ret = bmc150_accel_set_interrupt(data, BMC150_ACCEL_INT_ANY_MOTION,
 					 state);
 	if (ret < 0) {
 		mutex_unlock(&data->mutex);
 		return ret;
 	}
+
+	if (state)
+		bmc150_accel_set_mode(data, BMC150_ACCEL_SLEEP_MODE_LPM, 25000);
 
 	data->ev_enable_state = state;
 	mutex_unlock(&data->mutex);
