@@ -115,10 +115,6 @@
 		#address-cells = <1>;
 		#size-cells = <1>;
 		ranges;
-		linux,cma {
-			size = <0x2000000>;
-		};
-
 		/*
 		 * Where the stock kernel keeps its printk ring (log_pos_goal=0x8fff0000,
 		 * 32 KiB): after a reset it copies the old contents to /proc/printkbuf,
