@@ -456,6 +456,15 @@ static void bpf_mem_refill(struct irq_work *work)
 
 static void notrace irq_work_raise(struct bpf_mem_cache *c)
 {
+	/* Without a self-interrupt (uniprocessor ARM) queued irq_work only runs on
+	 * the next tick, so a burst of map updates drains the cache and fails with
+	 * -ENOMEM. Refill in place instead; callers already run with IRQs off,
+	 * which is the context the irq_work would have run in.
+	 */
+	if (!arch_irq_work_has_interrupt() && !in_nmi()) {
+		bpf_mem_refill(&c->refill_work);
+		return;
+	}
 	irq_work_queue(&c->refill_work);
 }
 
