@@ -5894,6 +5894,18 @@ static vm_fault_t handle_pte_fault(struct vm_fault *vmf)
 		if (vmf->flags & FAULT_FLAG_WRITE)
 			flush_tlb_fix_spurious_fault(vmf->vma, vmf->address,
 						     vmf->pte);
+		else if (IS_ENABLED(CONFIG_ARM)) {
+			/*
+			 * Seen on i.MX6SL (Cortex-A9 r2p10): a read of a file
+			 * page kept faulting for minutes with a correct entry
+			 * in both tables, until the entry was written again.
+			 */
+			pr_info_ratelimited("spurious read fault: %s[%d] at %lx\n",
+					    current->comm, current->pid,
+					    vmf->address);
+			set_pte_at(vmf->vma->vm_mm, vmf->address, vmf->pte, entry);
+			flush_tlb_page(vmf->vma, vmf->address);
+		}
 	}
 unlock:
 	pte_unmap_unlock(vmf->pte, vmf->ptl);
