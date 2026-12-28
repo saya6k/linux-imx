@@ -1898,8 +1898,20 @@ static int cyttsp4_core_resume(struct device *dev)
 	return 0;
 }
 
-EXPORT_GPL_RUNTIME_DEV_PM_OPS(cyttsp4_pm_ops,
-			      cyttsp4_core_suspend, cyttsp4_core_resume, NULL);
+/*
+ * Probe leaves the controller scanning while runtime PM already counts it as
+ * suspended, so system sleep cannot rely on the runtime state: put it to deep
+ * sleep here (a no-op if it already is) and wake it only if someone uses it.
+ */
+static int cyttsp4_core_system_resume(struct device *dev)
+{
+	return pm_runtime_active(dev) ? cyttsp4_core_resume(dev) : 0;
+}
+
+EXPORT_GPL_DEV_PM_OPS(cyttsp4_pm_ops) = {
+	SYSTEM_SLEEP_PM_OPS(cyttsp4_core_suspend, cyttsp4_core_system_resume)
+	RUNTIME_PM_OPS(cyttsp4_core_suspend, cyttsp4_core_resume, NULL)
+};
 
 static int cyttsp4_mt_open(struct input_dev *input)
 {
