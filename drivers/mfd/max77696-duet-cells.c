@@ -120,8 +120,8 @@ void duet_max77696_ensure_charging(void)
 	regmap_write(g_duet_chg_map, CHG_CNFG_06, 0x0c);
 	/* MODE=5 (Charger + Buck ON), WDTEN=0 */
 	regmap_write(g_duet_chg_map, CHG_CNFG_00, 0x05);
-	/* Factory WARIO_NORMAL_FCC = 466mA (0x0e * 33.3mA) */
-	regmap_write(g_duet_chg_map, CHG_CNFG_02, 0x0e);
+	/* Factory value for WHISKY, whose cell is 247 mAh: 133mA (0x04 * 33.3mA) */
+	regmap_write(g_duet_chg_map, CHG_CNFG_02, 0x04);
 	/* Factory MAX77696_CHARGER_A_ICL_ILIM_0P5A = 0x99 (500mA CHGINA limit) */
 	regmap_write(g_duet_chg_map, CHG_CNFG_09, 0x99);
 	/* Re-lock protected charger config registers */
@@ -205,7 +205,7 @@ static int charger_probe(struct platform_device *pdev)
 		return -ENODEV;
 	g_duet_chg_map = cfg.drv_data;
 	duet_max77696_ensure_charging();
-	dev_info(&pdev->dev, "max77696 charger configured: ILIM=500mA, FCC=466mA\n");
+	dev_info(&pdev->dev, "max77696 charger configured: ILIM=500mA, FCC=133mA\n");
 	cfg.supplied_to = charger_supplied_to;
 	cfg.num_supplicants = ARRAY_SIZE(charger_supplied_to);
 	psy = devm_power_supply_register(&pdev->dev, &charger_desc, &cfg);
