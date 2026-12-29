@@ -62,11 +62,15 @@ static const struct resource onkey_res[] = {
 	DEFINE_RES_IRQ_NAMED(7, "topsys"),
 };
 
+static const struct resource charger_res[] = {
+	DEFINE_RES_IRQ_NAMED(2, "chga"),
+};
+
 static const struct mfd_cell max77696_cells[] = {
 	{ .name = "max77696-regulator", },
 	{ .name = "duet-max77696-epd", .of_compatible = "amazon,duet-max77696-epd", },
 	{ .name = "max77696-onkey", .resources = onkey_res, .num_resources = 1, },
-	{ .name = "max77696-charger", },
+	{ .name = "max77696-charger", .resources = charger_res, .num_resources = 1, },
 	{ .name = "max77696-backlight", },
 	{ .name = "max77696-leds", },
 	{ .name = "max77696-adc", },

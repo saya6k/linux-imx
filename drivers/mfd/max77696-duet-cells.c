@@ -102,6 +102,7 @@ static struct platform_driver onkey_driver = {
 	.probe = onkey_probe,
 };
 
+#define CHG_INT		0x08	/* clears on read; KindleOS unmasks CHGINA, CHG and THM */
 #define CHG_INT_OK	0x0a
 #define CHGINA_OK	BIT(6)
 #define CHG_DTLS_01	0x0c
@@ -195,10 +196,30 @@ static const struct power_supply_desc charger_desc = {
 
 static char *charger_supplied_to[] = { "battery", "max170xx_battery" };
 
+void duet_max77696_leds_update(bool cable);
+
+/* A plug or unplug, asleep too (as stock), or a change of the charging state. */
+static irqreturn_t charger_irq(int irq, void *data)
+{
+	struct power_supply *psy = data;
+	struct regmap *map = power_supply_get_drvdata(psy);
+	unsigned int ints, ok;
+
+	pm_wakeup_event(psy->dev.parent, 500);
+	if (regmap_read(map, CHG_INT, &ints) || regmap_read(map, CHG_INT_OK, &ok))
+		return IRQ_NONE;
+	duet_max77696_leds_update((ok & CHGINA_OK) &&
+				  !(duet_soda_is_docked() && !duet_soda_usb_connected()));
+	power_supply_changed(psy);
+	return IRQ_HANDLED;
+}
+
 static int charger_probe(struct platform_device *pdev)
 {
 	struct power_supply_config cfg = { };
 	struct power_supply *psy;
+	unsigned int ints;
+	int irq, ret;
 
 	cfg.drv_data = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!cfg.drv_data)
@@ -209,7 +230,23 @@ static int charger_probe(struct platform_device *pdev)
 	cfg.supplied_to = charger_supplied_to;
 	cfg.num_supplicants = ARRAY_SIZE(charger_supplied_to);
 	psy = devm_power_supply_register(&pdev->dev, &charger_desc, &cfg);
-	return PTR_ERR_OR_ZERO(psy);
+	if (IS_ERR(psy))
+		return PTR_ERR(psy);
+	irq = platform_get_irq(pdev, 0);
+	if (irq < 0)
+		return 0;	/* the LEDs then follow the once-a-second cable check */
+	regmap_read(cfg.drv_data, CHG_INT, &ints);
+	ret = devm_request_threaded_irq(&pdev->dev, irq, NULL, charger_irq, IRQF_ONESHOT,
+					"max77696-charger", psy);
+	if (ret) {
+		dev_warn(&pdev->dev, "no charger interrupt: %d\n", ret);
+		return 0;
+	}
+	device_init_wakeup(&pdev->dev, true);
+	ret = dev_pm_set_wake_irq(&pdev->dev, irq);
+	if (ret)
+		dev_warn(&pdev->dev, "no wake irq: %d\n", ret);
+	return 0;
 }
 
 static struct platform_driver charger_driver = {
@@ -371,14 +408,18 @@ static int statled_set(struct led_classdev *cdev, enum led_brightness b)
 }
 
 static struct statled *duet_leds[2];	/* 0 green, 1 amber */
+static DEFINE_MUTEX(duet_leds_lock);
 
-/* As stock: amber while charging, green when full, dark without a cable. */
+/*
+ * As stock: amber while charging, green when full, dark without a cable.
+ */
 void duet_max77696_leds_update(bool cable)
 {
 	static int last = 2;
 	unsigned int dtls;
 	int n, lit = 2;	/* none */
 
+	guard(mutex)(&duet_leds_lock);
 	if (!duet_leds[1])
 		return;
 	if (cable) {
@@ -411,8 +452,6 @@ static int statled_probe(struct platform_device *pdev)
 		l->cdev.name = n ? "max77696:stat2" : "max77696:stat1";
 		l->cdev.max_brightness = 127;
 		l->cdev.brightness_set_blocking = statled_set;
-		/* An unplug does not wake the system, so do not sleep with one lit. */
-		l->cdev.flags = LED_CORE_SUSPENDRESUME;
 		ret = devm_led_classdev_register(&pdev->dev, &l->cdev);
 		if (ret)
 			return ret;
