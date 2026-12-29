@@ -266,7 +266,10 @@ static struct i2c_driver mrtc_driver = {
 #define OVERRIDE_ON	(BIT(3) | BIT(5) | BIT(7))
 #define SESSEND		BIT(4)
 
+extern void duet_max77696_leds_update(bool cable);
+
 struct uic {
+	int led_wait;
 	struct regmap *map, *anatop;
 	struct delayed_work work;
 	int vbus;
@@ -288,6 +291,11 @@ static void uic_work(struct work_struct *w)
 			regmap_write(u->anatop, ANADIG_VBUS + 4, BIT(3) | SESSEND);
 		}
 		dev_info(u->dev, "USB cable %s (STATUS1 0x%02x)\n", u->vbus ? "in" : "out", st);
+		duet_max77696_leds_update(u->vbus);
+		u->led_wait = 2;
+	} else if (u->vbus > 0 && --u->led_wait <= 0) {
+		duet_max77696_leds_update(true);
+		u->led_wait = 15;
 	}
 	schedule_delayed_work(&u->work, HZ);
 }

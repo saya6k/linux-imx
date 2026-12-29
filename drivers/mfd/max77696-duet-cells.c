@@ -370,6 +370,30 @@ static int statled_set(struct led_classdev *cdev, enum led_brightness b)
 	return ret ? ret : regmap_write(l->map, STATFLASH(l->n), b ? 0xf0 : 0x0f);
 }
 
+static struct statled *duet_leds[2];	/* 0 green, 1 amber */
+
+/* As stock: amber while charging, green when full, dark without a cable. */
+void duet_max77696_leds_update(bool cable)
+{
+	static int last = 2;
+	unsigned int dtls;
+	int n, lit = 2;	/* none */
+
+	if (!duet_leds[1])
+		return;
+	if (cable) {
+		if (regmap_read(duet_leds[0]->map, CHG_DTLS_01, &dtls))
+			return;
+		if ((dtls & 0xf) <= 4)
+			lit = (dtls & 0xf) == 4 ? 0 : 1;
+	}
+	if (lit == last)
+		return;
+	last = lit;
+	for (n = 0; n < 2; n++)
+		led_set_brightness(&duet_leds[n]->cdev, n == lit ? 0x1f : 0);
+}
+
 static int statled_probe(struct platform_device *pdev)
 {
 	struct regmap *map = dev_get_regmap(pdev->dev.parent, NULL);
@@ -387,10 +411,17 @@ static int statled_probe(struct platform_device *pdev)
 		l->cdev.name = n ? "max77696:stat2" : "max77696:stat1";
 		l->cdev.max_brightness = 127;
 		l->cdev.brightness_set_blocking = statled_set;
-		/* Left as found: the stock system puts them in manual mode, off. */
+		/* An unplug does not wake the system, so do not sleep with one lit. */
+		l->cdev.flags = LED_CORE_SUSPENDRESUME;
 		ret = devm_led_classdev_register(&pdev->dev, &l->cdev);
 		if (ret)
 			return ret;
+		/*
+		 * Started on the charger, KindleOS leaves its light on, and it
+		 * would stay on for good, asleep and unplugged too.
+		 */
+		led_set_brightness(&l->cdev, 0);
+		duet_leds[n] = l;
 	}
 	return 0;
 }
