@@ -12,6 +12,7 @@
 #include <linux/genalloc.h>
 #include <linux/irqchip/arm-gic.h>
 #include <linux/mfd/syscon.h>
+#include <linux/moduleparam.h>
 #include <linux/mfd/syscon/imx6q-iomuxc-gpr.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -597,7 +598,165 @@ struct imx6_cpu_pm_info {
 	u32 mmdc_io_val[MX6_MAX_MMDC_IO_NUM][3]; /* To save offset, value, low power settings */
 	u32 mmdc_num; /* Number of MMDC registers which need saved/restored. */
 	u32 mmdc_val[MX6_MAX_MMDC_NUM][2];
+	u32 duet_gpio1_p; /* 0: leave the I/O pad voltage alone */
+	u32 duet_gpio1_v;
 } __aligned(8);
+
+/*
+ * Kindle Oasis (duet): what the stock kernel also does around a suspend to RAM.
+ * Bit 0: I/O pads at 1.8 V instead of 3.3 V (GPIO1_22), in suspend-imx6.S.
+ * Bit 1: eMMC supplies off (GPIO4_17 3.2 V, GPIO4_23 1.8 V), its pads low.
+ * pm_imx6.duet_sleep=0 on the command line turns all of it off.
+ */
+#define DUET_SLEEP_IO_1V8	BIT(0)
+#define DUET_SLEEP_EMMC_OFF	BIT(1)
+#define DUET_SLEEP_2P5_OFF	BIT(2)
+#define DUET_SLEEP_ANALOG	BIT(3)	/* 3P0 off, current limits, USB clock off */
+#define DUET_SLEEP_DISP_OFF	BIT(4)	/* display power domain off */
+#define DUET_SLEEP_RAILS_OFF	BIT(5)	/* panel, touch and USB PHY supplies off */
+#define DUET_ANATOP_BASE	0x020c8000
+#define DUET_GPC_BASE		0x020dc000
+unsigned int duet_sleep = 0x3f; /* also read by the MAX77696 and touch drivers */
+static void __iomem *duet_anatop, *duet_gpc;
+static u32 duet_ccgr3, duet_ccgr6, duet_pup, duet_3p0;
+module_param(duet_sleep, uint, 0644);
+
+#define DUET_GPIO1_BASE		0x0209c000
+#define DUET_GPIO4_BASE		0x020a8000
+#define DUET_GPIO5_BASE		0x020ac000
+#define DUET_EMMC_3V2		BIT(17)			/* GPIO4 */
+#define DUET_EMMC_1V8		BIT(23)			/* GPIO4 */
+#define DUET_SD2_GPIO4		GENMASK(31, 27)		/* RST, DAT3, 6, 1, 5 */
+#define DUET_SD2_GPIO5		GENMASK(5, 0)		/* DAT7, 0, 4, 2, CMD, CLK */
+#define DUET_SD2_MUX		0x254			/* CLK ... RST */
+#define DUET_SD2_PAD		0x55c
+#define DUET_SD2_PADS		11
+#define DUET_PAD_SUSPEND	0x13070			/* 100k down, as stock */
+
+static void __iomem *duet_gpio4, *duet_gpio5, *duet_iomuxc;
+/* mux register: EPDC D0-D7, GDCLK, GDOE, GDSP, SDCE0, SDCLK, SDLE, SDOE, touch INTB */
+static const u16 duet_epdc_mux[] = {
+	0x090, 0x094, 0x0b0, 0x0b4, 0x0b8, 0x0bc, 0x0c0, 0x0c4,
+	0x0d0, 0x0d4, 0x0dc, 0x100, 0x110, 0x114, 0x118, 0x1a0,
+};
+/* pad register - mux register */
+#define DUET_EPDC_PAD(i)	(duet_epdc_mux[i] == 0x1a0 ? 0x308 : 0x2f0)
+static u32 duet_epdc[ARRAY_SIZE(duet_epdc_mux)][2];
+static u32 duet_sd2[DUET_SD2_PADS][2], duet_gpio_save[4];
+
+/* The panel's logic supply is off: nothing may feed it through its inputs. */
+static void duet_epdc_pads_off(void)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(duet_epdc_mux); i++) {
+		void __iomem *mux = duet_iomuxc + duet_epdc_mux[i];
+
+		duet_epdc[i][0] = readl(mux);
+		duet_epdc[i][1] = readl(mux + DUET_EPDC_PAD(i));
+		writel(DUET_PAD_SUSPEND, mux + DUET_EPDC_PAD(i));
+		writel(5, mux);
+	}
+}
+
+static void duet_epdc_pads_on(void)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(duet_epdc_mux); i++) {
+		void __iomem *mux = duet_iomuxc + duet_epdc_mux[i];
+
+		writel(duet_epdc[i][1], mux + DUET_EPDC_PAD(i));
+		writel(duet_epdc[i][0], mux);
+	}
+}
+
+#define DUET_GPIO2_BASE		0x020a0000
+#define DUET_GPIO_DIR		4
+#define DUET_BT_REG_ON		BIT(19)			/* GPIO2 */
+#define DUET_COVER_GPIO2	(BIT(9) | BIT(12))	/* OTG_SW, BOOST */
+#define DUET_COVER_SCL		BIT(7)			/* GPIO2 */
+#define DUET_COVER_VBUS		BIT(16)			/* GPIO4 */
+#define DUET_BT_DEV_WAKE	BIT(13)			/* GPIO5 */
+#if IS_ENABLED(CONFIG_POWER_SODA_DUET)
+extern bool duet_soda_is_docked(void);
+#else
+static inline bool duet_soda_is_docked(void) { return false; }
+#endif
+
+static void __iomem *duet_gpio2;
+static u32 duet_pins[5];
+
+/* KindleOS drives these low where our drivers leave them floating or high. */
+static void duet_pins_off(void)
+{
+	duet_pins[0] = readl(duet_gpio2);
+	duet_pins[1] = readl(duet_gpio2 + DUET_GPIO_DIR);
+	duet_pins[2] = readl(duet_gpio4);
+	duet_pins[3] = readl(duet_gpio4 + DUET_GPIO_DIR);
+	duet_pins[4] = readl(duet_gpio5);
+	if (!duet_soda_is_docked()) {
+		writel(duet_pins[0] & ~DUET_COVER_GPIO2, duet_gpio2);
+		writel((duet_pins[1] | DUET_COVER_GPIO2) & ~DUET_COVER_SCL,
+		       duet_gpio2 + DUET_GPIO_DIR);
+		writel(duet_pins[2] & ~DUET_COVER_VBUS, duet_gpio4);
+		writel(duet_pins[3] | DUET_COVER_VBUS, duet_gpio4 + DUET_GPIO_DIR);
+	}
+	/* active low: only with the chip off, or it would be kept awake */
+	if (!(duet_pins[0] & DUET_BT_REG_ON))
+		writel(duet_pins[4] & ~DUET_BT_DEV_WAKE, duet_gpio5);
+}
+
+static void duet_pins_on(void)
+{
+	writel(duet_pins[4], duet_gpio5);
+	writel(duet_pins[3], duet_gpio4 + DUET_GPIO_DIR);
+	writel(duet_pins[2], duet_gpio4);
+	writel(duet_pins[1], duet_gpio2 + DUET_GPIO_DIR);
+	writel(duet_pins[0], duet_gpio2);
+}
+
+static void duet_emmc_off(void)
+{
+	int i;
+
+	duet_gpio_save[0] = readl(duet_gpio4);
+	duet_gpio_save[1] = readl(duet_gpio4 + 4);
+	duet_gpio_save[2] = readl(duet_gpio5);
+	duet_gpio_save[3] = readl(duet_gpio5 + 4);
+	writel(duet_gpio_save[0] & ~DUET_SD2_GPIO4, duet_gpio4);
+	writel(duet_gpio_save[1] | DUET_SD2_GPIO4, duet_gpio4 + 4);
+	writel(duet_gpio_save[2] & ~DUET_SD2_GPIO5, duet_gpio5);
+	writel(duet_gpio_save[3] | DUET_SD2_GPIO5, duet_gpio5 + 4);
+	for (i = 0; i < DUET_SD2_PADS; i++) {
+		duet_sd2[i][0] = readl(duet_iomuxc + DUET_SD2_MUX + 4 * i);
+		duet_sd2[i][1] = readl(duet_iomuxc + DUET_SD2_PAD + 4 * i);
+		writel(DUET_PAD_SUSPEND, duet_iomuxc + DUET_SD2_PAD + 4 * i);
+		writel(5, duet_iomuxc + DUET_SD2_MUX + 4 * i);
+	}
+	writel(readl(duet_gpio4) & ~DUET_EMMC_1V8, duet_gpio4);
+	mdelay(2);	/* takes longer to drain */
+	writel(readl(duet_gpio4) & ~DUET_EMMC_3V2, duet_gpio4);
+}
+
+static void duet_emmc_on(void)
+{
+	int i;
+
+	/* 3.2 V first, so that nothing feeds back */
+	writel(readl(duet_gpio4) | DUET_EMMC_3V2, duet_gpio4);
+	udelay(200);
+	writel(readl(duet_gpio4) | DUET_EMMC_1V8, duet_gpio4);
+	udelay(200);
+	for (i = 0; i < DUET_SD2_PADS; i++) {
+		writel(duet_sd2[i][1], duet_iomuxc + DUET_SD2_PAD + 4 * i);
+		writel(duet_sd2[i][0], duet_iomuxc + DUET_SD2_MUX + 4 * i);
+	}
+	writel(duet_gpio_save[1], duet_gpio4 + 4);
+	writel(duet_gpio_save[0], duet_gpio4);
+	writel(duet_gpio_save[3], duet_gpio5 + 4);
+	writel(duet_gpio_save[2], duet_gpio5);
+}
 
 void imx6_set_int_mem_clk_lpm(bool enable)
 {
@@ -831,8 +990,12 @@ static void imx6_qspi_restore(struct qspi_regs *pregs, int reg_num)
 		writel_relaxed(pregs[i].value, qspi_base + pregs[i].offset);
 }
 
+static unsigned int duet_sleep_begin(void);
+static void duet_sleep_end(unsigned int on);
+
 static int imx6q_pm_enter(suspend_state_t state)
 {
+	unsigned int duet;
 	unsigned int console_saved_reg[10] = {0};
 	static unsigned int ccm_ccgr4, ccm_ccgr6;
 
@@ -914,7 +1077,9 @@ static int imx6q_pm_enter(suspend_state_t state)
 		}
 
 		/* Zzz ... */
+		duet = duet_sleep_begin();
 		cpu_suspend(0, imx6q_suspend_finish);
+		duet_sleep_end(duet);
 
 		if (cpu_is_imx6sx() && imx_gpc_is_mf_mix_off()) {
 			writel_relaxed(ccm_ccgr4, ccm_base + CCGR4);
@@ -1061,6 +1226,98 @@ void __init imx6_pm_map_io(void)
 	*((unsigned long *)iram_tlb_base_addr + i) =
 		(MX6Q_L2_BASE_ADDR & 0xFFF00000) | TT_ATTRIB_NON_CACHEABLE_1M;
 }
+
+static unsigned int duet_sleep_begin(void)
+{
+	struct imx6_cpu_pm_info *pm_info = suspend_ocram_base;
+	unsigned int on = duet_iomuxc && imx6_suspend_in_ocram_fn ? duet_sleep : 0;
+
+	if (on & DUET_SLEEP_RAILS_OFF) {
+		duet_epdc_pads_off();
+		duet_pins_off();
+	}
+	if (on & DUET_SLEEP_EMMC_OFF)
+		duet_emmc_off();
+	/*
+	 * The stock kernel lets VDD2P5 drop and pulls it down, where
+	 * imx_anatop_pre_suspend() keeps its weak regulator running.
+	 */
+	if (on & DUET_SLEEP_2P5_OFF) {
+		writel(BIT(18), duet_anatop + 0x138);	/* no weak 2P5 */
+		writel(BIT(3), duet_anatop + 0x134);	/* 2P5 pull-down */
+		writel(BIT(29), duet_anatop + 0x148);	/* no FET overdrive */
+	}
+	if (on & DUET_SLEEP_ANALOG) {
+		duet_3p0 = readl(duet_anatop + 0x120);
+		writel(BIT(0), duet_anatop + 0x128);
+		writel(BIT(2), duet_anatop + 0x114);
+		writel(BIT(2), duet_anatop + 0x124);
+		writel(BIT(2), duet_anatop + 0x134);
+		duet_pup = readl(duet_gpc + 0x2a4);
+		writel(0x3f3f, duet_gpc + 0x2a4);
+		duet_ccgr6 = readl(ccm_base + 0x80);
+		writel(duet_ccgr6 & ~0x3, ccm_base + 0x80);
+	}
+	if (on & DUET_SLEEP_DISP_OFF) {
+		duet_ccgr3 = readl(ccm_base + 0x74);
+		writel(duet_ccgr3 | 0xffc, ccm_base + 0x74);
+		writel(0xffffffff, duet_gpc + 0x244);
+		writel(0xffffffff, duet_gpc + 0x248);
+		writel(1, duet_gpc + 0x240);
+		writel(readl(duet_gpc) | BIT(4), duet_gpc);
+		udelay(50);
+		writel(duet_ccgr3 & ~0xffc, ccm_base + 0x74);
+	}
+	if (pm_info) {
+		pm_info->duet_gpio1_p = on & DUET_SLEEP_IO_1V8 ? DUET_GPIO1_BASE : 0;
+		pm_info->duet_gpio1_v = on & DUET_SLEEP_IO_1V8 ?
+			(u32)IMX_IO_P2V(DUET_GPIO1_BASE) : 0;
+	}
+	return on;
+}
+
+static void duet_sleep_end(unsigned int on)
+{
+	if (on & DUET_SLEEP_DISP_OFF) {
+		writel(duet_ccgr3 | 0xffc, ccm_base + 0x74);
+		writel(0, duet_gpc + 0x240);
+		writel(readl(duet_gpc) | BIT(5), duet_gpc);
+		udelay(100);
+		writel(1, duet_gpc + 0x24c);
+		writel(duet_ccgr3, ccm_base + 0x74);
+	}
+	if (on & DUET_SLEEP_ANALOG) {
+		writel(duet_ccgr6, ccm_base + 0x80);
+		writel(duet_pup, duet_gpc + 0x2a4);
+		writel(BIT(2), duet_anatop + 0x118);
+		writel(BIT(2), duet_anatop + 0x128);
+		writel(BIT(2), duet_anatop + 0x138);
+		writel(duet_3p0 & BIT(0), duet_anatop + 0x124);
+	}
+	if (on & DUET_SLEEP_2P5_OFF)
+		writel(BIT(3), duet_anatop + 0x138);
+	if (on & DUET_SLEEP_EMMC_OFF)
+		duet_emmc_on();
+	if (on & DUET_SLEEP_RAILS_OFF) {
+		duet_pins_on();
+		duet_epdc_pads_on();
+	}
+}
+
+static int __init duet_sleep_init(void)
+{
+	if (!of_machine_is_compatible("amazon,duet"))
+		return 0;
+	duet_gpio4 = ioremap(DUET_GPIO4_BASE, SZ_4K);
+	duet_gpio5 = ioremap(DUET_GPIO5_BASE, SZ_4K);
+	duet_anatop = ioremap(DUET_ANATOP_BASE, SZ_4K);
+	duet_gpc = ioremap(DUET_GPC_BASE, SZ_4K);
+	duet_gpio2 = ioremap(DUET_GPIO2_BASE, SZ_4K);
+	if (duet_gpio2 && duet_gpio4 && duet_gpio5 && duet_anatop && duet_gpc)
+		duet_iomuxc = ioremap(MX6Q_IOMUXC_BASE_ADDR, SZ_4K);
+	return 0;
+}
+late_initcall(duet_sleep_init);
 
 static int __init imx6q_suspend_init(const struct imx6_pm_socdata *socdata)
 {

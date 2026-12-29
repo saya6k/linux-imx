@@ -65,6 +65,9 @@
 /* below offsets depends on MX6_MAX_MMDC_IO_NUM(36) definition */
 #define PM_INFO_MMDC_NUM_OFFSET			0x208
 #define PM_INFO_MMDC_VAL_OFFSET			0x20C
+/* below offsets also depend on MX6_MAX_MMDC_NUM(36) definition */
+#define PM_INFO_DUET_GPIO1_P_OFFSET		0x32C
+#define PM_INFO_DUET_GPIO1_V_OFFSET		0x330
 
 #define MX6Q_SRC_GPR1	0x20
 #define MX6Q_SRC_GPR2	0x24
@@ -78,8 +81,20 @@
 #define MX6Q_CCM_CCR	0x0
 #define MX6Q_ANATOP_CORE	0x140
 
+/* Kindle Oasis: GPIO1_22 high = 3.3 V I/O pads, low = 1.8 V */
+#define DUET_IO_3V3	(1 << 22)
+
 	.align 3
 	.arm
+
+	/* \off: PM_INFO_DUET_GPIO1_{P,V}_OFFSET, zero there = leave it alone */
+	.macro	duet_io_3v3, off
+	ldr	r7, [r0, #\off]
+	cmp	r7, #0x0
+	ldrne	r6, [r7]
+	orrne	r6, r6, #DUET_IO_3V3
+	strne	r6, [r7]
+	.endm
 
 	/* Check if the cpu is cortex-a7 */
 	.macro is_cortex_a7
@@ -572,6 +587,13 @@ set_mmdc_io_lpm:
 	str	r6, [r11, #0x8]
 set_mmdc_lpm_done:
 
+	/* as the stock kernel does once the DRAM is in self-refresh */
+	ldr	r7, [r0, #PM_INFO_DUET_GPIO1_V_OFFSET]
+	cmp	r7, #0x0
+	ldrne	r6, [r7]
+	bicne	r6, r6, #DUET_IO_3V3
+	strne	r6, [r7]
+
 	/*
 	 * mask all GPC interrupts before
 	 * enabling the RBC counters to
@@ -673,6 +695,7 @@ ldo_bypass_restore:
 	orr	r10, r10, #0x1f
 	str	r10, [r11, #MX6Q_ANATOP_CORE]
 ldo_check_done2:
+	duet_io_3v3 PM_INFO_DUET_GPIO1_V_OFFSET
 	mov	r5, #0x0
 	/* check whether it supports Mega/Fast off */
 	ldr	r6, [r0, #PM_INFO_MMDC_NUM_OFFSET]
@@ -709,6 +732,7 @@ resume:
 	orr	r7, r7, #0x1f
 	str	r7, [r11, #MX6Q_ANATOP_CORE]
 ldo_check_done3:
+	duet_io_3v3 PM_INFO_DUET_GPIO1_P_OFFSET
 	/* get physical resume address from pm_info. */
 	ldr	lr, [r0, #PM_INFO_RESUME_ADDR_OFFSET]
 	/* clear core0's entry and parameter */

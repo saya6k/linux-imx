@@ -18,6 +18,7 @@
 #include <linux/input/mt.h>
 #include <linux/interrupt.h>
 #include <linux/pm_runtime.h>
+#include <linux/suspend.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 
@@ -1903,13 +1904,56 @@ static int cyttsp4_core_resume(struct device *dev)
  * suspended, so system sleep cannot rely on the runtime state: put it to deep
  * sleep here (a no-op if it already is) and wake it only if someone uses it.
  */
+#define DUET_SLEEP_RAILS_OFF	BIT(5)	/* arch/arm/mach-imx/pm-imx6.c */
+extern unsigned int duet_sleep;
+
+static int cyttsp4_core_system_suspend(struct device *dev)
+{
+	struct cyttsp4 *cd = dev_get_drvdata(dev);
+
+	if (pm_suspend_target_state != PM_SUSPEND_MEM ||
+	    !(duet_sleep & DUET_SLEEP_RAILS_OFF))
+		return cyttsp4_core_suspend(dev);
+
+	/*
+	 * The PMIC driver cuts the supplies later on, so as stock, hold it in
+	 * reset instead of sending the sleep command: that would fail, and stop
+	 * the suspend, if the controller were still starting up.
+	 */
+	flush_work(&cd->startup_work);
+	cyttsp4_stop_wd_timer(cd);
+	disable_irq(cd->irq);
+	mutex_lock(&cd->system_lock);
+	cd->md.is_suspended = true;
+	cd->sleep_state = SS_SLEEP_ON;
+	mutex_unlock(&cd->system_lock);
+	gpio_set_value(cd->cpdata->rst_gpio, 0);
+	cd->supply_cut = true;
+	return 0;
+}
+
 static int cyttsp4_core_system_resume(struct device *dev)
 {
+	struct cyttsp4 *cd = dev_get_drvdata(dev);
+
+	if (cd->supply_cut) {
+		cd->supply_cut = false;
+		enable_irq(cd->irq);
+		mutex_lock(&cd->system_lock);
+		if (pm_runtime_active(dev)) {
+			cd->md.is_suspended = false;
+			cd->sleep_state = SS_SLEEP_OFF;
+		}
+		/* resets it; goes back to sleep if sleep_state is still on */
+		cyttsp4_queue_startup_(cd);
+		mutex_unlock(&cd->system_lock);
+		return 0;
+	}
 	return pm_runtime_active(dev) ? cyttsp4_core_resume(dev) : 0;
 }
 
 EXPORT_GPL_DEV_PM_OPS(cyttsp4_pm_ops) = {
-	SYSTEM_SLEEP_PM_OPS(cyttsp4_core_suspend, cyttsp4_core_system_resume)
+	SYSTEM_SLEEP_PM_OPS(cyttsp4_core_system_suspend, cyttsp4_core_system_resume)
 	RUNTIME_PM_OPS(cyttsp4_core_suspend, cyttsp4_core_resume, NULL)
 };
 

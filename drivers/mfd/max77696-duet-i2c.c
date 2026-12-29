@@ -266,10 +266,19 @@ static struct i2c_driver mrtc_driver = {
 #define OVERRIDE_ON	(BIT(3) | BIT(5) | BIT(7))
 #define SESSEND		BIT(4)
 
+/* Stock turns the ID-pin ADC off in suspend (max77696_uic_suspend). */
+#define UIC_INTMASK2		0x06
+#define UIC_SYSCTRL2		0x08
+#define UIC_ADC_BIT		BIT(0)	/* in both registers */
+#define DUET_SLEEP_RAILS_OFF	BIT(5)	/* arch/arm/mach-imx/pm-imx6.c */
+extern unsigned int duet_sleep;
+
 extern void duet_max77696_leds_update(bool cable);
 
 struct uic {
 	int led_wait;
+	unsigned int intmask2, sysctrl2;
+	bool adc_cut;
 	struct regmap *map, *anatop;
 	struct delayed_work work;
 	int vbus;
@@ -331,11 +340,40 @@ static void uic_remove(struct i2c_client *client)
 	cancel_delayed_work_sync(&u->work);
 }
 
+static int uic_suspend(struct device *dev)
+{
+	struct uic *u = i2c_get_clientdata(to_i2c_client(dev));
+
+	if (!(duet_sleep & DUET_SLEEP_RAILS_OFF) ||
+	    regmap_read(u->map, UIC_INTMASK2, &u->intmask2) ||
+	    regmap_read(u->map, UIC_SYSCTRL2, &u->sysctrl2))
+		return 0;
+	u->adc_cut = true;
+	regmap_write(u->map, UIC_INTMASK2, u->intmask2 & ~UIC_ADC_BIT);
+	regmap_write(u->map, UIC_SYSCTRL2, u->sysctrl2 & ~UIC_ADC_BIT);
+	return 0;
+}
+
+static int uic_resume(struct device *dev)
+{
+	struct uic *u = i2c_get_clientdata(to_i2c_client(dev));
+
+	if (!u->adc_cut)
+		return 0;
+	u->adc_cut = false;
+	if (regmap_write(u->map, UIC_INTMASK2, u->intmask2) ||
+	    regmap_write(u->map, UIC_SYSCTRL2, u->sysctrl2))
+		dev_err(dev, "ADC not restored\n");
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(uic_pm, uic_suspend, uic_resume);
+
 static const struct of_device_id uic_of[] = { { .compatible = "maxim,max77696-uic" }, { } };
 static const struct i2c_device_id uic_id[] = { { "max77696-uic", 0 }, { } };
 
 static struct i2c_driver uic_driver = {
-	.driver = { .name = "max77696-uic", .of_match_table = uic_of },
+	.driver = { .name = "max77696-uic", .of_match_table = uic_of, .pm = pm_sleep_ptr(&uic_pm) },
 	.probe = uic_probe,
 	.remove = uic_remove,
 	.id_table = uic_id,

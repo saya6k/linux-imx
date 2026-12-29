@@ -334,6 +334,7 @@ struct cyttsp4 {
 	int exclusive_waits;
 	atomic_t ignore_irq;
 	bool invalid_touch_app;
+	bool supply_cut;
 	struct cyttsp4_mt_data md;
 	struct cyttsp4_platform_data *pdata;
 	struct cyttsp4_core_platform_data *cpdata;

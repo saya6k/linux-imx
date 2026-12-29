@@ -15,10 +15,12 @@
  * BUCK1 (VDDARM), which sits in FPS2 at power-up slot 3 with the longest slot
  * time (TFPS 7); left so, deep sleep here never came back (the board reset).
  * Lab126's max77696_buck_suspend() moves BUCK1 to slot 0 and TFPS 0 for the
- * length of a suspend; do the same.
+ * length of a suspend; do the same. Its LDO driver also lowers LDO7 from 3.2 V
+ * to 1.8 V over a suspend.
  *
  * Licensed under the GPL-2.
  */
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -27,14 +29,36 @@
 #include <linux/regulator/of_regulator.h>
 #include <linux/suspend.h>
 
+#define MAX77696_LDO7_CNFG1	0x4f
+#define MAX77696_LDO_TV_MASK	0x3f
+#define MAX77696_LDO7_TV_SUSPEND	0x14	/* 800 mV + 20 * 50 mV */
 #define MAX77696_CNFG_FPS2	0x82
 #define MAX77696_FPSBUCK1	0x8c
 /* FPSBUCK: SRC bits 7:6 (2 = FPS2), PU slot bits 5:3, PD slot bits 2:0 */
 #define MAX77696_FPSBUCK1_SUSPEND	((2 << 6) | (0 << 3) | 7)
 
+/*
+ * What the stock drivers switch off in suspend and this board keeps on: the
+ * USB PHY (LDO2, only without a cable), the panel logic (LSW1) and the touch
+ * controller (LSW2, LSW3). Behind bit 5 of pm_imx6.duet_sleep.
+ */
+#define DUET_SLEEP_RAILS_OFF	BIT(5)
+#define MAX77696_CHG_INT_OK	0x0a
+#define MAX77696_CHGINA_OK	BIT(6)
+extern unsigned int duet_sleep;
+
+static const struct {
+	u8 reg, mask, val;
+} max77696_sleep_rails[] = {
+	{ 0x45, 0xc0 }, { 0x5c, 0x01 }, { 0x5d, 0x01 }, { 0x5e, 0x01 },
+	{ 0x39, 0x30, 0x10 }, { 0x3a, 0x30, 0x10 },	/* BUCK1, 2: dynamic standby */
+};
+
 struct max77696_regulator {
+	unsigned int rail[ARRAY_SIZE(max77696_sleep_rails)];
+	bool rail_cut[ARRAY_SIZE(max77696_sleep_rails)];
 	struct regmap *map;
-	unsigned int fpsbuck1, cnfg_fps2;
+	unsigned int fpsbuck1, cnfg_fps2, ldo7;
 	bool fps_patched;
 };
 
@@ -159,6 +183,13 @@ static int max77696_regulator_suspend(struct device *dev)
 		goto err;
 	}
 	priv->fps_patched = true;
+	/* only costs power if it fails */
+	if (regmap_read(priv->map, MAX77696_LDO7_CNFG1, &priv->ldo7) ||
+	    regmap_update_bits(priv->map, MAX77696_LDO7_CNFG1,
+			       MAX77696_LDO_TV_MASK, MAX77696_LDO7_TV_SUSPEND)) {
+		dev_warn(dev, "LDO7 not lowered\n");
+		priv->ldo7 = 0;
+	}
 	return 0;
 err:
 	dev_err(dev, "FPS setup for suspend: %d\n", ret);
@@ -173,6 +204,11 @@ static int max77696_regulator_resume(struct device *dev)
 	if (!priv->fps_patched)
 		return 0;
 	priv->fps_patched = false;
+	if (priv->ldo7) {
+		if (regmap_write(priv->map, MAX77696_LDO7_CNFG1, priv->ldo7))
+			dev_err(dev, "LDO7 not restored\n");
+		usleep_range(1000, 2000);
+	}
 	ret = regmap_write(priv->map, MAX77696_FPSBUCK1, priv->fpsbuck1);
 	ret2 = regmap_write(priv->map, MAX77696_CNFG_FPS2, priv->cnfg_fps2);
 	if (ret || ret2)
@@ -180,9 +216,58 @@ static int max77696_regulator_resume(struct device *dev)
 	return ret ? ret : ret2;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(max77696_regulator_pm,
-				max77696_regulator_suspend,
-				max77696_regulator_resume);
+/* Late, so that the panel and touch drivers are done with their supplies. */
+static int max77696_regulator_suspend_late(struct device *dev)
+{
+	struct max77696_regulator *priv = dev_get_drvdata(dev);
+	unsigned int ok;
+	int i;
+
+	if (pm_suspend_target_state != PM_SUSPEND_MEM ||
+	    !(duet_sleep & DUET_SLEEP_RAILS_OFF))
+		return 0;
+	if (regmap_read(priv->map, MAX77696_CHG_INT_OK, &ok))
+		ok = MAX77696_CHGINA_OK;
+	for (i = ok & MAX77696_CHGINA_OK ? 1 : 0; i < ARRAY_SIZE(max77696_sleep_rails); i++) {
+		if (regmap_read(priv->map, max77696_sleep_rails[i].reg, &priv->rail[i]))
+			continue;
+		/* set even if the write fails: it may have reached the chip */
+		priv->rail_cut[i] = true;
+		if (regmap_write(priv->map, max77696_sleep_rails[i].reg,
+				 (priv->rail[i] & ~max77696_sleep_rails[i].mask) |
+				 max77696_sleep_rails[i].val))
+			dev_warn(dev, "rail 0x%02x not cut\n", max77696_sleep_rails[i].reg);
+	}
+	return 0;
+}
+
+static int max77696_regulator_resume_early(struct device *dev)
+{
+	struct max77696_regulator *priv = dev_get_drvdata(dev);
+	bool cut = false;
+	int i, try;
+
+	for (i = 0; i < ARRAY_SIZE(max77696_sleep_rails); i++) {
+		if (!priv->rail_cut[i])
+			continue;
+		cut = true;
+		priv->rail_cut[i] = false;
+		for (try = 0; try < 3; try++)
+			if (!regmap_write(priv->map, max77696_sleep_rails[i].reg, priv->rail[i]))
+				break;
+		if (try == 3)
+			dev_err(dev, "rail 0x%02x not restored\n", max77696_sleep_rails[i].reg);
+	}
+	if (cut)
+		usleep_range(2000, 3000);
+	return 0;
+}
+
+static const struct dev_pm_ops max77696_regulator_pm = {
+	SYSTEM_SLEEP_PM_OPS(max77696_regulator_suspend, max77696_regulator_resume)
+	LATE_SYSTEM_SLEEP_PM_OPS(max77696_regulator_suspend_late,
+				 max77696_regulator_resume_early)
+};
 
 static struct platform_driver max77696_regulator_driver = {
 	.driver = {
