@@ -78,7 +78,6 @@ struct duet_soda {
 	int scl_gpio;
 	int sda_gpio;
 	int sda_pu_gpio;
-	int boost_gpio;
 	int ext_chg_gpio;
 	int vbus_en_gpio;
 	int otg_sw_gpio;
@@ -88,7 +87,7 @@ struct duet_soda {
 	bool dock_irq_active;
 	bool sda_data_mode;
 	bool vbus_on;
-	bool boost_on;
+	int boost_on;	/* -1: as KindleOS left it */
 
 	struct i2c_adapter adap;
 	struct i2c_algo_bit_data bit_data;
@@ -266,6 +265,7 @@ static void soda_set_vbus(struct duet_soda *s, bool enable)
 }
 
 extern void duet_max77696_ensure_charging(void);
+extern int duet_max77696_cover_boost(bool on);
 
 static int soda_read_main_soc(void)
 {
@@ -284,15 +284,10 @@ static int soda_read_main_soc(void)
 
 static void soda_set_boost(struct duet_soda *s, bool enable)
 {
-	if (!gpio_is_valid(s->boost_gpio))
-		return;
 	if (s->boost_on == enable)
 		return;
-	/* Stock Amazon polarity: INPUT (Hi-Z) = boost ON, OUTPUT HIGH = boost OFF */
-	if (enable)
-		gpio_direction_input(s->boost_gpio);
-	else
-		gpio_direction_output(s->boost_gpio, 1);
+	if (duet_max77696_cover_boost(enable))
+		return;
 	s->boost_on = enable;
 	dev_info(s->dev, "cover->internal boost %s (cover=%d%%)\n",
 		 enable ? "ON" : "OFF", s->soc);
@@ -314,7 +309,7 @@ static void soda_update_charger_hw(struct duet_soda *s)
 		main_soc = soda_read_main_soc();
 		if (main_soc < 0)
 			want_boost = (s->soc > 5);
-		else if (s->boost_on)
+		else if (s->boost_on > 0)
 			want_boost = (main_soc < 95 && s->soc > 3);
 		else
 			want_boost = (main_soc < 85 && s->soc > 5);
@@ -640,7 +635,7 @@ static int duet_soda_probe(struct platform_device *pdev)
 	s->scl_gpio = of_get_named_gpio(np, "scl-gpios", 0);
 	s->sda_gpio = of_get_named_gpio(np, "sda-gpios", 0);
 	s->sda_pu_gpio = of_get_named_gpio(np, "sda-pu-gpios", 0);
-	s->boost_gpio = of_get_named_gpio(np, "boost-gpios", 0);
+	s->boost_on = -1;
 	s->ext_chg_gpio = of_get_named_gpio(np, "ext-chg-gpios", 0);
 	s->vbus_en_gpio = of_get_named_gpio(np, "vbus-en-gpios", 0);
 	s->otg_sw_gpio = of_get_named_gpio(np, "otg-sw-gpios", 0);
@@ -666,10 +661,6 @@ static int duet_soda_probe(struct platform_device *pdev)
 	if (ret) return ret;
 	ret = devm_gpio_request_one(dev, s->vbus_en_gpio, GPIOF_IN, "soda_vbus_en");
 	if (ret) return ret;
-	if (gpio_is_valid(s->boost_gpio)) {
-		devm_gpio_request_one(dev, s->boost_gpio, GPIOF_IN, "soda_boost");
-		s->boost_on = true;
-	}
 	if (gpio_is_valid(s->otg_sw_gpio))
 		devm_gpio_request_one(dev, s->otg_sw_gpio, GPIOF_IN, "soda_otg_sw");
 
@@ -758,9 +749,32 @@ static const struct of_device_id duet_soda_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, duet_soda_of_match);
 
+/*
+ * Nothing watches the main cell in sleep (stock wakes on a gauge alert), so let the cover top it
+ * up there: the PMIC stops by itself when the cell is full.
+ */
+static int duet_soda_suspend(struct device *dev)
+{
+	struct duet_soda *s = dev_get_drvdata(dev);
+	int soc;
+
+	mutex_lock(&s->lock);
+	if (duet_soda_is_docked() && !duet_soda_usb_connected() && s->fg_valid && s->soc > 5) {
+		soc = soda_read_main_soc();
+		if (soc >= 0 && soc < 95) {
+			soda_set_boost(s, true);
+			duet_max77696_ensure_charging();
+		}
+	}
+	mutex_unlock(&s->lock);
+	return 0;
+}
+static DEFINE_SIMPLE_DEV_PM_OPS(duet_soda_pm_ops, duet_soda_suspend, NULL);
+
 static struct platform_driver duet_soda_driver = {
 	.driver = {
 		.name = "soda",
+		.pm = pm_sleep_ptr(&duet_soda_pm_ops),
 		.of_match_table = duet_soda_of_match,
 	},
 	.probe = duet_soda_probe,

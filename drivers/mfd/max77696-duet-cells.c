@@ -110,6 +110,9 @@ static struct platform_driver onkey_driver = {
 #define CHG_CNFG_02	0x11
 #define CHG_CNFG_06	0x15
 #define CHG_CNFG_09	0x18
+#define GPIO1_CNFG	0x76	/* DO bit 3, input bit 1 */
+#define GPIO1_DO	BIT(3)
+#define GPIO1_IN	BIT(1)
 
 static struct regmap *g_duet_chg_map;
 
@@ -129,6 +132,19 @@ void duet_max77696_ensure_charging(void)
 	regmap_write(g_duet_chg_map, CHG_CNFG_06, 0x00);
 }
 EXPORT_SYMBOL_GPL(duet_max77696_ensure_charging);
+
+/*
+ * The battery cover's 5 V output hangs on the PMIC's GPIO1, not on the SoC pin of the first
+ * boards: input lets the cover feed us, high stops it.  KindleOS leaves it either way.
+ */
+int duet_max77696_cover_boost(bool on)
+{
+	if (!g_duet_chg_map)
+		return -EPROBE_DEFER;
+	return regmap_update_bits(g_duet_chg_map, GPIO1_CNFG, GPIO1_DO | GPIO1_IN,
+				  on ? GPIO1_IN : GPIO1_DO);
+}
+EXPORT_SYMBOL_GPL(duet_max77696_cover_boost);
 
 #if IS_ENABLED(CONFIG_POWER_SODA_DUET)
 extern bool duet_soda_is_docked(void);

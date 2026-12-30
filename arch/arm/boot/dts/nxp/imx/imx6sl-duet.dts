@@ -79,7 +79,6 @@
 		scl-gpios = <&gpio2 7 GPIO_ACTIVE_HIGH>;
 		sda-gpios = <&gpio2 8 GPIO_ACTIVE_HIGH>;
 		otg-sw-gpios = <&gpio2 9 GPIO_ACTIVE_HIGH>;
-		boost-gpios = <&gpio2 12 GPIO_ACTIVE_HIGH>;
 		sda-pu-gpios = <&gpio2 14 GPIO_ACTIVE_HIGH>;
 		vbus-en-gpios = <&gpio4 16 GPIO_ACTIVE_HIGH>;
 		ext-chg-gpios = <&gpio5 15 GPIO_ACTIVE_LOW>;
