@@ -752,19 +752,26 @@ static const struct of_device_id duet_soda_of_match[] = {
 MODULE_DEVICE_TABLE(of, duet_soda_of_match);
 
 /*
- * Nothing watches the main cell in sleep (stock wakes on a gauge alert), so let the cover top it
- * up there: the PMIC stops by itself when the cell is full.
+ * Keep cover-to-body charging consistent across sleep: start only when the main
+ * cell actually needs charging (same thresholds as awake), and turn boost off
+ * once full so brief alarm wakeups do not leave the 5 V boost running all night.
  */
 static int duet_soda_suspend(struct device *dev)
 {
 	struct duet_soda *s = dev_get_drvdata(dev);
+	bool want_boost = false;
 
 	mutex_lock(&s->lock);
-	if (duet_soda_is_docked() && !duet_soda_usb_connected() && s->fg_valid && s->soc > 5 &&
-	    soda_main_below(95, 4100)) {
-		soda_set_boost(s, true);
-		duet_max77696_ensure_charging();
+	if (duet_soda_is_docked() && !duet_soda_usb_connected() && s->fg_valid &&
+	    s->temp_c >= SODA_TEMP_MIN_C && s->temp_c <= SODA_TEMP_MAX_C) {
+		if (s->boost_on > 0)
+			want_boost = s->soc > 3 && soda_main_below(95, 4100);
+		else
+			want_boost = s->soc > 5 && soda_main_below(85, 3950);
 	}
+	soda_set_boost(s, want_boost);
+	if (want_boost)
+		duet_max77696_ensure_charging();
 	mutex_unlock(&s->lock);
 	return 0;
 }
