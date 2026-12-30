@@ -40,6 +40,7 @@
 #include <linux/dma/imx-dma.h>
 #include <asm/cacheflush.h>
 
+#include "duet_reagl.h"
 #include "epdc_regs.h"
 
 /*
@@ -77,13 +78,6 @@
 
 int duet_max77696_display_temp(int *celsius);
 static u8 duet_wf_mode_version;
-
-/* Slots of the Oasis waveform file, mode version 0x19 */
-#define DUET_WF_DU	1
-#define DUET_WF_GC16	2
-#define DUET_WF_GL16	3
-#define DUET_WF_A2	6
-#define DUET_WF_DU4	7
 static u32 duet_buf_pix_fmt = EPDC_FORMAT_BUF_PIXEL_FORMAT_P4N;
 static u32 duet_waveform_mc;
 static unsigned int duet_epdc_bpp;
@@ -108,6 +102,9 @@ struct update_desc_list {
 	u32 epdc_stride;	/* Depends on rotation & whether we skip PxP */
 	struct list_head upd_marker_list; /* List of markers for this update */
 	u32 update_order;	/* Numeric ordering value for update */
+	bool wb_pause;		/* REAGL: held between working buffer and scan */
+	bool wb_resumed;
+	struct mxcfb_rect wb_region;
 };
 
 /* This structure represents a list node containing both
@@ -791,7 +788,8 @@ static void epdc_set_update_stride(u32 stride)
 }
 
 static void epdc_submit_update(u32 lut_num, u32 waveform_mode, u32 update_mode,
-			       bool use_dry_run, bool use_test_mode, u32 np_val)
+			       bool use_dry_run, bool pause, bool use_test_mode,
+			       u32 np_val)
 {
 	u32 reg_val = 0;
 
@@ -815,11 +813,28 @@ static void epdc_submit_update(u32 lut_num, u32 waveform_mode, u32 update_mode,
 				EPDC_UPD_CTRL_WAVEFORM_MODE_MASK);
 
 	reg_val |= (use_dry_run ? EPDC_UPD_CTRL_DRY_RUN : 0) |
+	    (pause ? EPDC_UPD_CTRL_AUTOWV_PAUSE : 0) |
 	    ((lut_num << EPDC_UPD_CTRL_LUT_SEL_OFFSET) &
 	     EPDC_UPD_CTRL_LUT_SEL_MASK) |
 	    update_mode;
 
 	__raw_writel(reg_val, EPDC_UPD_CTRL);
+}
+
+static void epdc_resume_update(void)
+{
+	__raw_writel(__raw_readl(EPDC_UPD_CTRL) & ~EPDC_UPD_CTRL_AUTOWV_PAUSE,
+		     EPDC_UPD_CTRL);
+}
+
+/* An update that is paused signals this instead of a complete working buffer. */
+static void epdc_upd_done_intr(bool enable)
+{
+	if (!enable)
+		__raw_writel(EPDC_IRQ_UPD_DONE_IRQ, EPDC_IRQ_MASK_CLEAR);
+	__raw_writel(EPDC_IRQ_UPD_DONE_IRQ, EPDC_IRQ_CLEAR);
+	if (enable)
+		__raw_writel(EPDC_IRQ_UPD_DONE_IRQ, EPDC_IRQ_MASK_SET);
 }
 
 static inline bool epdc_is_lut_complete(int rev, u32 lut_num)
@@ -2345,7 +2360,7 @@ static int epdc_process_update(struct update_data_list *upd_data_list,
 static u32 duet_merged_waveform(u32 a, u32 b)
 {
 	static const u8 order[] = {
-		DUET_WF_GC16, DUET_WF_GL16, DUET_WF_DU4, DUET_WF_DU,
+		DUET_WF_GC16, DUET_WF_REAGL, DUET_WF_GL16, DUET_WF_DU4, DUET_WF_DU,
 	};
 	int i;
 
@@ -2461,6 +2476,7 @@ static void epdc_submit_work_func(struct work_struct *work)
 	struct mxcfb_rect adj_update_region, *upd_region;
 	bool end_merge = false;
 	bool is_transform;
+	bool reagl;
 	u32 update_addr;
 	int *err_dist;
 	int ret;
@@ -2831,8 +2847,20 @@ static void epdc_submit_work_func(struct work_struct *work)
 					true);
 	}
 
-	/* Enable Collision and WB complete IRQs */
-	epdc_working_buf_intr(true);
+	reagl = duet_wf_mode_version == 0x19 &&
+		upd_data_list->update_desc->upd_data.waveform_mode == DUET_WF_REAGL;
+	upd_data_list->update_desc->wb_pause = reagl;
+	upd_data_list->update_desc->wb_resumed = false;
+
+	/* Enable Collision and WB complete IRQs, or the one of a paused update */
+	if (reagl) {
+		upd_data_list->update_desc->wb_region = adj_update_region;
+		epdc_working_buf_intr(false);
+		epdc_clear_working_buf_irq();
+		epdc_upd_done_intr(true);
+	} else {
+		epdc_working_buf_intr(true);
+	}
 
 	/* Program EPDC update to process buffer */
 	if (upd_data_list->update_desc->upd_data.temp != TEMP_USE_AMBIENT) {
@@ -2859,7 +2887,7 @@ static void epdc_submit_work_func(struct work_struct *work)
 			   upd_data_list->update_desc->upd_data.update_mode,
 			   (upd_data_list->update_desc->upd_data.flags
 				& EPDC_FLAG_TEST_COLLISION) ? true : false,
-			   false, 0);
+			   reagl, false, 0);
 
 	/* Release buffer queues */
 	mutex_unlock(&fb_data->queue_mutex);
@@ -3160,7 +3188,7 @@ static int mxc_epdc_fb_send_single_update(struct mxcfb_update_data *upd_data,
 			   upd_desc->upd_data.update_mode,
 			   (upd_desc->upd_data.flags
 				& EPDC_FLAG_TEST_COLLISION) ? true : false,
-			   false, 0);
+			   false, false, 0);
 
 	mutex_unlock(&fb_data->queue_mutex);
 	return 0;
@@ -3933,6 +3961,35 @@ static void epdc_intr_work_func(struct work_struct *work)
 			complete(&fb_data->updates_done);
 	}
 
+	/* An update that waits for REAGL between working buffer and scan */
+	if (epdc_waiting_on_wb && fb_data->cur_update->update_desc->wb_pause) {
+		struct update_desc_list *desc = fb_data->cur_update->update_desc;
+
+		if (!(__raw_readl(EPDC_IRQ) & EPDC_IRQ_UPD_DONE_IRQ)) {
+			mutex_unlock(&fb_data->queue_mutex);
+			return;
+		}
+		epdc_lut_cancelled = epdc_is_lut_cancelled();
+		epdc_collision = epdc_is_collision();
+		desc->wb_pause = false;
+		epdc_upd_done_intr(false);
+		if (!epdc_lut_cancelled) {
+			/* A collision is reported once it has been resumed. */
+			desc->wb_resumed = true;
+			duet_reagl_run(fb_data->dev, fb_data->working_buffer_virt,
+				       fb_data->working_buffer_phys,
+				       &desc->wb_region,
+				       fb_data->cur_mode->vmode->xres,
+				       fb_data->cur_mode->vmode->yres);
+			epdc_working_buf_intr(true);
+			epdc_resume_update();
+			mutex_unlock(&fb_data->queue_mutex);
+			return;
+		}
+		/* Void: no pixel is left to show and nothing follows the pause. */
+		epdc_wb_busy = 0;
+	}
+
 	/* Is Working Buffer busy? */
 	if (epdc_wb_busy) {
 		/* Can't submit another update until WB is done */
@@ -3946,6 +4003,10 @@ static void epdc_intr_work_func(struct work_struct *work)
 	 */
 	if (epdc_waiting_on_wb) {
 		dev_dbg(fb_data->dev, "\nWorking buffer completed\n");
+
+		/* Void here only says that nothing was left after the pause. */
+		if (fb_data->cur_update->update_desc->wb_resumed)
+			epdc_lut_cancelled = 0;
 
 		/* Signal completion if submit workqueue was waiting on WB */
 		if (fb_data->waiting_for_wb) {
@@ -4324,7 +4385,7 @@ static void epdc_intr_work_func(struct work_struct *work)
 	epdc_submit_update(fb_data->cur_update->lut_num,
 			   fb_data->cur_update->update_desc->upd_data.waveform_mode,
 			   fb_data->cur_update->update_desc->upd_data.update_mode,
-			   false, false, 0);
+			   false, false, false, 0);
 
 	/* Release buffer queues */
 	mutex_unlock(&fb_data->queue_mutex);
@@ -4361,7 +4422,7 @@ static void draw_mode0(struct mxc_epdc_fb_data *fb_data)
 	if (fb_data->rev > 20)
 		epdc_set_update_stride(0);
 	epdc_submit_update(0, fb_data->wv_modes.mode_init, UPDATE_MODE_FULL,
-		false, true, 0xFF);
+		false, false, true, 0xFF);
 
 	dev_dbg(fb_data->dev, "Mode0 update - Waiting for LUT to complete...\n");
 
@@ -4978,16 +5039,19 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 	}
 
 	fb_data->working_buffer_size = vmode->yres * vmode->xres * 2;
-	/* Allocate memory for EPDC working buffer */
+	/* Allocate memory for EPDC working buffer, cached: REAGL goes over it */
 	fb_data->working_buffer_virt =
-	    dma_alloc_coherent(&pdev->dev, fb_data->working_buffer_size,
-			       &fb_data->working_buffer_phys,
-			       GFP_DMA | GFP_KERNEL);
+	    dma_alloc_noncoherent(&pdev->dev, fb_data->working_buffer_size,
+				  &fb_data->working_buffer_phys,
+				  DMA_BIDIRECTIONAL, GFP_KERNEL);
 	if (fb_data->working_buffer_virt == NULL) {
 		dev_err(&pdev->dev, "Can't allocate mem for working buf!\n");
 		ret = -ENOMEM;
 		goto out_copybuffer;
 	}
+	dma_sync_single_for_device(&pdev->dev, fb_data->working_buffer_phys,
+				   fb_data->working_buffer_size,
+				   DMA_BIDIRECTIONAL);
 
 	/* Initialize EPDC pins */
 	pinctrl = devm_pinctrl_get_select_default(&pdev->dev);
@@ -5216,10 +5280,10 @@ static int mxc_epdc_fb_probe(struct platform_device *pdev)
 out_lutmap:
 	kfree(fb_data->pxp_conf.proc_data.lut_map);
 out_dma_work_buf:
-	dma_free_wc(&pdev->dev,
-		    fb_data->working_buffer_size,
-		    fb_data->working_buffer_virt,
-		    fb_data->working_buffer_phys);
+	dma_free_noncoherent(&pdev->dev, fb_data->working_buffer_size,
+			     fb_data->working_buffer_virt,
+			     fb_data->working_buffer_phys,
+			     DMA_BIDIRECTIONAL);
 out_copybuffer:
 	dma_free_wc(&pdev->dev,
 		    fb_data->max_pix_size*2,
@@ -5272,9 +5336,9 @@ static void mxc_epdc_fb_remove(struct platform_device *pdev)
 	if (fb_data->phys_addr_updbuf != NULL)
 		kfree(fb_data->phys_addr_updbuf);
 
-	dma_free_wc(&pdev->dev, fb_data->working_buffer_size,
+	dma_free_noncoherent(&pdev->dev, fb_data->working_buffer_size,
 				fb_data->working_buffer_virt,
-				fb_data->working_buffer_phys);
+				fb_data->working_buffer_phys, DMA_BIDIRECTIONAL);
 	if (fb_data->waveform_buffer_virt != NULL)
 		dma_free_wc(&pdev->dev, fb_data->waveform_buffer_size,
 				fb_data->waveform_buffer_virt,
