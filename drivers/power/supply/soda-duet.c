@@ -267,19 +267,25 @@ static void soda_set_vbus(struct duet_soda *s, bool enable)
 extern void duet_max77696_ensure_charging(void);
 extern int duet_max77696_cover_boost(bool on);
 
-static int soda_read_main_soc(void)
+/*
+ * On a worn cell the gauge can read near 100 % until just before it is empty, so a low voltage
+ * counts as low whatever the gauge says. An unreadable gauge counts as low too.
+ */
+static bool soda_main_below(int soc, int mv)
 {
 	struct power_supply *main_psy;
 	union power_supply_propval val;
-	int soc = -1;
+	bool below;
 
 	main_psy = power_supply_get_by_name("max170xx_battery");
 	if (!main_psy)
-		return -1;
-	if (power_supply_get_property(main_psy, POWER_SUPPLY_PROP_CAPACITY, &val) == 0)
-		soc = val.intval;
+		return true;
+	below = power_supply_get_property(main_psy, POWER_SUPPLY_PROP_CAPACITY, &val) ||
+		val.intval < soc ||
+		power_supply_get_property(main_psy, POWER_SUPPLY_PROP_VOLTAGE_AVG, &val) ||
+		val.intval < mv * 1000;
 	power_supply_put(main_psy);
-	return soc;
+	return below;
 }
 
 static void soda_set_boost(struct duet_soda *s, bool enable)
@@ -302,17 +308,13 @@ static void soda_update_charger_hw(struct duet_soda *s)
 		       s->temp_c <= SODA_TEMP_MAX_C;
 	bool want_chg = docked && usb && temp_ok;
 	bool want_boost = false;
-	int main_soc;
 	u8 val;
 
 	if (docked && !usb && temp_ok) {
-		main_soc = soda_read_main_soc();
-		if (main_soc < 0)
-			want_boost = (s->soc > 5);
-		else if (s->boost_on > 0)
-			want_boost = (main_soc < 95 && s->soc > 3);
+		if (s->boost_on > 0)
+			want_boost = s->soc > 3 && soda_main_below(95, 4100);
 		else
-			want_boost = (main_soc < 85 && s->soc > 5);
+			want_boost = s->soc > 5 && soda_main_below(85, 3950);
 	}
 
 	soda_set_boost(s, want_boost);
@@ -756,15 +758,12 @@ MODULE_DEVICE_TABLE(of, duet_soda_of_match);
 static int duet_soda_suspend(struct device *dev)
 {
 	struct duet_soda *s = dev_get_drvdata(dev);
-	int soc;
 
 	mutex_lock(&s->lock);
-	if (duet_soda_is_docked() && !duet_soda_usb_connected() && s->fg_valid && s->soc > 5) {
-		soc = soda_read_main_soc();
-		if (soc >= 0 && soc < 95) {
-			soda_set_boost(s, true);
-			duet_max77696_ensure_charging();
-		}
+	if (duet_soda_is_docked() && !duet_soda_usb_connected() && s->fg_valid && s->soc > 5 &&
+	    soda_main_below(95, 4100)) {
+		soda_set_boost(s, true);
+		duet_max77696_ensure_charging();
 	}
 	mutex_unlock(&s->lock);
 	return 0;
