@@ -3361,8 +3361,15 @@ static int mxc_epdc_fb_ioctl(struct fb_info *info, unsigned int cmd,
 			struct mxcfb_update_marker_data upd_marker_data;
 			if (!copy_from_user(&upd_marker_data, argp,
 				sizeof(upd_marker_data))) {
+				/*
+				 * do_fb_ioctl() holds the fb_info lock. Kept over a
+				 * waveform (0.7 s for GL16), it would stall every
+				 * MXCFB_SEND_UPDATE and with it the next frame.
+				 */
+				unlock_fb_info(info);
 				ret = mxc_epdc_fb_wait_update_complete(
 					&upd_marker_data, info);
+				lock_fb_info(info);
 				if (copy_to_user(argp, &upd_marker_data,
 					sizeof(upd_marker_data)))
 					ret = -EFAULT;
