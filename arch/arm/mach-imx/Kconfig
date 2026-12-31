@@ -167,6 +167,7 @@ config SOC_IMX6SL
 	bool "i.MX6 SoloLite support"
 	select ARM_ERRATA_754322
 	select ARM_ERRATA_775420
+	select HAVE_IMX_BUSFREQ
 	select PINCTRL_IMX6SL
 	select SOC_IMX6
 

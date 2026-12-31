@@ -127,10 +127,6 @@
 		};
 	};
 
-	soc {
-		/delete-node/ busfreq;
-	};
-
 	/*
 	 * BCM4343W on USDHC3: WL_REG_ON is GPIO2_15 (LCD_CLK pad), high = on
 	 * (stock mx6_wario_gpio.c brcm_gpio_wifi_power_enable).

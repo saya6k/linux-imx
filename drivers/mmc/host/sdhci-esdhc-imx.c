@@ -24,6 +24,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pinctrl/consumer.h>
+#include <linux/busfreq-imx.h>
 #include <linux/pm_runtime.h>
 #include "sdhci-cqhci.h"
 #include "sdhci-pltfm.h"
@@ -1836,6 +1837,9 @@ static int sdhci_esdhc_imx_probe(struct platform_device *pdev)
 			(host->mmc->pm_caps & MMC_PM_WAKE_SDIO_IRQ))
 		device_set_wakeup_capable(&pdev->dev, true);
 
+#ifdef CONFIG_PM
+	request_bus_freq(BUS_FREQ_HIGH);
+#endif
 	pm_runtime_set_active(&pdev->dev);
 	pm_runtime_set_autosuspend_delay(&pdev->dev, 50);
 	pm_runtime_use_autosuspend(&pdev->dev);
@@ -1868,6 +1872,9 @@ static void sdhci_esdhc_imx_remove(struct platform_device *pdev)
 	dead = (readl(host->ioaddr + SDHCI_INT_STATUS) == 0xffffffff);
 	pm_runtime_disable(&pdev->dev);
 	pm_runtime_put_noidle(&pdev->dev);
+#ifdef CONFIG_PM
+	release_bus_freq(BUS_FREQ_HIGH);
+#endif
 
 	sdhci_remove_host(host, dead);
 
@@ -1973,6 +1980,8 @@ static int sdhci_esdhc_runtime_suspend(struct device *dev)
 	if (imx_data->socdata->flags & ESDHC_FLAG_PMQOS)
 		cpu_latency_qos_remove_request(&imx_data->pm_qos_req);
 
+	release_bus_freq(BUS_FREQ_HIGH);
+
 	return ret;
 }
 
@@ -1982,6 +1991,8 @@ static int sdhci_esdhc_runtime_resume(struct device *dev)
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
 	struct pltfm_imx_data *imx_data = sdhci_pltfm_priv(pltfm_host);
 	int err;
+
+	request_bus_freq(BUS_FREQ_HIGH);
 
 	if (imx_data->socdata->flags & ESDHC_FLAG_PMQOS)
 		cpu_latency_qos_add_request(&imx_data->pm_qos_req, 0);
@@ -2021,6 +2032,7 @@ disable_ahb_clk:
 remove_pm_qos_request:
 	if (imx_data->socdata->flags & ESDHC_FLAG_PMQOS)
 		cpu_latency_qos_remove_request(&imx_data->pm_qos_req);
+	release_bus_freq(BUS_FREQ_HIGH);
 	return err;
 }
 #endif

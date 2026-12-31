@@ -63,6 +63,9 @@ static bool cancel_reduce_bus_freq;
 static struct device *busfreq_dev;
 static int busfreq_suspended;
 static int bus_freq_scaling_is_active;
+static bool default_enable;
+module_param(default_enable, bool, 0444);
+MODULE_PARM_DESC(default_enable, "Enable busfreq scaling at boot (default: false)");
 static int high_bus_count, med_bus_count, audio_bus_count, low_bus_count;
 static unsigned int ddr_low_rate;
 static int cur_bus_freq_mode;
@@ -1041,13 +1044,15 @@ static int bus_freq_pm_notify(struct notifier_block *nb, unsigned long event,
 {
 	mutex_lock(&bus_freq_mutex);
 
-	if (event == PM_SUSPEND_PREPARE) {
+	if (event == PM_SUSPEND_PREPARE || event == PM_HIBERNATION_PREPARE ||
+	    event == PM_RESTORE_PREPARE) {
 		if (cpu_is_imx7d() && imx_src_is_m4_enabled())
 			imx_mu_lpm_ready(false);
 		high_bus_count++;
 		set_high_bus_freq(1);
 		busfreq_suspended = 1;
-	} else if (event == PM_POST_SUSPEND) {
+	} else if (event == PM_POST_SUSPEND || event == PM_POST_HIBERNATION ||
+		   event == PM_POST_RESTORE) {
 		busfreq_suspended = 0;
 		high_bus_count--;
 		if (cpu_is_imx7d() && imx_src_is_m4_enabled())
@@ -1256,7 +1261,7 @@ static int busfreq_probe(struct platform_device *pdev)
 	ultra_low_bus_freq_mode = 0;
 	cur_bus_freq_mode = BUS_FREQ_HIGH;
 
-	bus_freq_scaling_is_active = 1;
+	bus_freq_scaling_is_active = default_enable ? 1 : 0;
 	bus_freq_scaling_initialized = 1;
 
 	ddr_low_rate = LPAPM_CLK;
@@ -1266,9 +1271,10 @@ static int busfreq_probe(struct platform_device *pdev)
 	register_pm_notifier(&imx_bus_freq_pm_notifier);
 	register_reboot_notifier(&imx_busfreq_reboot_notifier);
 
-	/* enter low bus mode if no high speed device enabled */
-	schedule_delayed_work(&bus_freq_daemon,
-		msecs_to_jiffies(20000));
+	/* enter low bus mode if enabled at boot and no high speed device is active */
+	if (default_enable)
+		schedule_delayed_work(&bus_freq_daemon,
+			msecs_to_jiffies(20000));
 
 	/*
 	 * Need to make sure to an entry for the ddr freq change code
