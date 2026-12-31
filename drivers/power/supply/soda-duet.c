@@ -775,7 +775,52 @@ static int duet_soda_suspend(struct device *dev)
 	mutex_unlock(&s->lock);
 	return 0;
 }
-static DEFINE_SIMPLE_DEV_PM_OPS(duet_soda_pm_ops, duet_soda_suspend, NULL);
+static int duet_soda_freeze(struct device *dev)
+{
+	struct duet_soda *s = dev_get_drvdata(dev);
+
+	cancel_delayed_work_sync(&s->poll_work);
+	cancel_delayed_work_sync(&s->vbus_work);
+	return 0;
+}
+
+static int duet_soda_poweroff(struct device *dev)
+{
+	struct duet_soda *s = dev_get_drvdata(dev);
+
+	cancel_delayed_work_sync(&s->poll_work);
+	cancel_delayed_work_sync(&s->vbus_work);
+	mutex_lock(&s->lock);
+	soda_set_boost(s, false);
+	soda_set_vbus(s, false);
+	mutex_unlock(&s->lock);
+	return 0;
+}
+
+static int duet_soda_restore(struct device *dev)
+{
+	struct duet_soda *s = dev_get_drvdata(dev);
+
+	mutex_lock(&s->lock);
+	/* Hardware state may have been reset by KindleOS or poweroff. */
+	s->boost_on = -1;
+	s->vbus_on = false;
+	soda_config_sda_pad(s, false);
+	s->sda_data_mode = false;
+	atomic_set(&g_soda_usb_conn, soda_usb_pin_low(s) ? 1 : 0);
+	atomic_set(&g_soda_docked, soda_dock_pin_low(s) ? 1 : 0);
+	mutex_unlock(&s->lock);
+	schedule_delayed_work(&s->poll_work, msecs_to_jiffies(250));
+	return 0;
+}
+
+static const struct dev_pm_ops duet_soda_pm_ops = {
+	.suspend = pm_sleep_ptr(duet_soda_suspend),
+	.freeze = pm_sleep_ptr(duet_soda_freeze),
+	.thaw = pm_sleep_ptr(duet_soda_restore),
+	.poweroff = pm_sleep_ptr(duet_soda_poweroff),
+	.restore = pm_sleep_ptr(duet_soda_restore),
+};
 
 static struct platform_driver duet_soda_driver = {
 	.driver = {

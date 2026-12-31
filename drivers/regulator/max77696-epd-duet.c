@@ -150,6 +150,7 @@ static int duet_epd_probe(struct platform_device *pdev)
 	regmap_read(epd->map, EPDCNFG, &cnfg);
 	config.dev = dev;
 	config.driver_data = epd;
+	platform_set_drvdata(pdev, epd);
 	config.regmap = epd->map;
 	for (i = 0; i < ARRAY_SIZE(duet_epd_desc); i++) {
 		struct regulator_dev *rdev =
@@ -170,10 +171,27 @@ static const struct of_device_id duet_epd_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, duet_epd_of_match);
 
+#ifdef CONFIG_PM_SLEEP
+static int duet_epd_restore(struct device *dev)
+{
+	struct duet_epd *epd = dev_get_drvdata(dev);
+
+	/* KindleOS/handoff leaves DISP_GATED (LSW1) off; re-enable panel logic supply. */
+	return regmap_update_bits(epd->map, LSW1_CNTRL, LSW_OUTLS, LSW_OUTLS);
+}
+
+static const struct dev_pm_ops duet_epd_pm_ops = {
+	.restore = duet_epd_restore,
+};
+#endif
+
 static struct platform_driver duet_epd_driver = {
 	.driver = {
 		.name = "duet-max77696-epd",
 		.of_match_table = duet_epd_of_match,
+#ifdef CONFIG_PM_SLEEP
+		.pm = &duet_epd_pm_ops,
+#endif
 	},
 	.probe = duet_epd_probe,
 };

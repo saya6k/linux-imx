@@ -79,6 +79,7 @@ static int onkey_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	k->input->name = "max77696-onkey";
 	k->input->phys = "max77696-onkey/input0";
+	platform_set_drvdata(pdev, k);
 	input_set_capability(k->input, EV_KEY, KEY_POWER);
 	ret = input_register_device(k->input);
 	if (ret)
@@ -97,8 +98,24 @@ static int onkey_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int onkey_restore(struct device *dev)
+{
+	struct onkey *k = dev_get_drvdata(dev);
+	unsigned int dummy;
+
+	regmap_read(k->map, GLBLINT, &dummy);
+	return regmap_write(k->map, GLBLINTM, (u8)~(EN0_R | EN0_F | GLBL_IRQ));
+}
+
+static const struct dev_pm_ops onkey_pm_ops = {
+	.restore = pm_sleep_ptr(onkey_restore),
+};
+
 static struct platform_driver onkey_driver = {
-	.driver = { .name = "max77696-onkey" },
+	.driver = {
+		.name = "max77696-onkey",
+		.pm = pm_sleep_ptr(&onkey_pm_ops),
+	},
 	.probe = onkey_probe,
 };
 
@@ -248,6 +265,7 @@ static int charger_probe(struct platform_device *pdev)
 	psy = devm_power_supply_register(&pdev->dev, &charger_desc, &cfg);
 	if (IS_ERR(psy))
 		return PTR_ERR(psy);
+	platform_set_drvdata(pdev, psy);
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
 		return 0;	/* the LEDs then follow the once-a-second cable check */
@@ -265,8 +283,32 @@ static int charger_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int charger_restore(struct device *dev)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	unsigned int ints, ok;
+
+	duet_max77696_ensure_charging();
+	if (g_duet_chg_map) {
+		regmap_read(g_duet_chg_map, CHG_INT, &ints);
+		if (!regmap_read(g_duet_chg_map, CHG_INT_OK, &ok))
+			duet_max77696_leds_update((ok & CHGINA_OK) &&
+				!(duet_soda_is_docked() && !duet_soda_usb_connected()));
+	}
+	if (psy)
+		power_supply_changed(psy);
+	return 0;
+}
+
+static const struct dev_pm_ops charger_pm_ops = {
+	.restore = pm_sleep_ptr(charger_restore),
+};
+
 static struct platform_driver charger_driver = {
-	.driver = { .name = "max77696-charger" },
+	.driver = {
+		.name = "max77696-charger",
+		.pm = pm_sleep_ptr(&charger_pm_ops),
+	},
 	.probe = charger_probe,
 };
 
@@ -429,9 +471,10 @@ static DEFINE_MUTEX(duet_leds_lock);
 /*
  * As stock: amber while charging, green when full, dark without a cable.
  */
+static int duet_leds_last = 2;
+
 void duet_max77696_leds_update(bool cable)
 {
-	static int last = 2;
 	unsigned int dtls;
 	int n, lit = 2;	/* none */
 
@@ -444,9 +487,9 @@ void duet_max77696_leds_update(bool cable)
 		if ((dtls & 0xf) <= 4)
 			lit = (dtls & 0xf) == 4 ? 0 : 1;
 	}
-	if (lit == last)
+	if (lit == duet_leds_last)
 		return;
-	last = lit;
+	duet_leds_last = lit;
 	for (n = 0; n < 2; n++)
 		led_set_brightness(&duet_leds[n]->cdev, n == lit ? 0x1f : 0);
 }
@@ -481,8 +524,28 @@ static int statled_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int statled_restore(struct device *dev)
+{
+	int n;
+
+	guard(mutex)(&duet_leds_lock);
+	duet_leds_last = -1;
+	for (n = 0; n < 2; n++) {
+		if (duet_leds[n])
+			led_set_brightness(&duet_leds[n]->cdev, 0);
+	}
+	return 0;
+}
+
+static const struct dev_pm_ops statled_pm_ops = {
+	.restore = pm_sleep_ptr(statled_restore),
+};
+
 static struct platform_driver statled_driver = {
-	.driver = { .name = "max77696-leds" },
+	.driver = {
+		.name = "max77696-leds",
+		.pm = pm_sleep_ptr(&statled_pm_ops),
+	},
 	.probe = statled_probe,
 };
 
