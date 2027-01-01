@@ -127,7 +127,7 @@ int update_lpddr2_freq(int ddr_rate)
 	if (ddr_rate == curr_ddr_rate)
 		return 0;
 
-	printk(KERN_DEBUG "\nBus freq set to %d start...\n", ddr_rate);
+	pr_debug("\nBus freq set to %d start...\n", ddr_rate);
 
 	spin_lock_irqsave(&freq_lock, flags);
 	/*
@@ -149,7 +149,7 @@ int update_lpddr2_freq(int ddr_rate)
 	curr_ddr_rate = ddr_rate;
 	spin_unlock_irqrestore(&freq_lock, flags);
 
-	printk(KERN_DEBUG "\nBus freq set to %d done...\n", ddr_rate);
+	pr_debug("\nBus freq set to %d done...\n", ddr_rate);
 
 	return 0;
 }
@@ -192,7 +192,7 @@ int update_lpddr2_freq_smp(int ddr_rate)
 	if (ddr_rate == curr_ddr_rate)
 		return 0;
 
-	printk(KERN_DEBUG "Bus freq set to %d start...\n", ddr_rate);
+	pr_debug("Bus freq set to %d start...\n", ddr_rate);
 
 	for (i=0; i < mmdc_settings_size; i++) {
 		iram_mmdc_settings[i][0] = mmdc_settings[i][0];
@@ -273,7 +273,7 @@ int update_lpddr2_freq_smp(int ddr_rate)
 
 	local_irq_enable();
 
-	printk(KERN_DEBUG "Bus freq set to %d done! cpu=%d\n", ddr_rate, me);
+	pr_debug("Bus freq set to %d done! cpu=%d\n", ddr_rate, me);
 
 	return 0;
 }
