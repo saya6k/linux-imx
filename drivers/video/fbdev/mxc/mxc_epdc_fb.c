@@ -2305,11 +2305,20 @@ static int epdc_process_update(struct update_data_list *upd_data_list,
 	if (duet_buf_pix_fmt == EPDC_FORMAT_BUF_PIXEL_FORMAT_P5N)
 		fb_data->pxp_conf.proc_data.lut_transform |= PXP_LUT_AA;
 
+	/*
+	 * PxP DMA reads the framebuffer and writes the update buffer in DDR
+	 * before epdc_powerup() takes its own runtime-PM busfreq reference.
+	 * Keep busfreq HIGH across both PxP calls so imx6sl low-bus mode
+	 * cannot bypass PLL2 / put DDR into self-refresh mid-transfer.
+	 */
+	request_bus_freq(BUS_FREQ_HIGH);
+
 	/* This is a blocking call, so upon return PxP tx should be done */
 	ret = pxp_process_update(fb_data, src_width, src_height,
 		&pxp_upd_region);
 	if (ret) {
 		dev_err(fb_data->dev, "Unable to submit PxP update task.\n");
+		release_bus_freq(BUS_FREQ_HIGH);
 		mutex_unlock(&fb_data->pxp_mutex);
 		return ret;
 	}
@@ -2324,11 +2333,13 @@ static int epdc_process_update(struct update_data_list *upd_data_list,
 	ret = pxp_complete_update(fb_data, &hist_stat);
 	if (ret) {
 		dev_err(fb_data->dev, "Unable to complete PxP update task.\n");
+		release_bus_freq(BUS_FREQ_HIGH);
 		mutex_unlock(&fb_data->pxp_mutex);
 		return ret;
 	}
 
 	mutex_unlock(&fb_data->pxp_mutex);
+	release_bus_freq(BUS_FREQ_HIGH);
 
 	/* Update waveform mode from PxP histogram results */
 	if ((fb_data->rev <= 20) &&
