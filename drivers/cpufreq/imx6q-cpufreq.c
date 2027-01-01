@@ -4,6 +4,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/busfreq-imx.h>
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/err.h>
@@ -21,9 +22,10 @@
 #define PU_SOC_VOLTAGE_HIGH	1275000
 #define FREQ_1P2_GHZ		1200000000
 
-static struct regulator *arm_reg;
+static struct regulator *cpufreq_arm_reg;
 static struct regulator *pu_reg;
-static struct regulator *soc_reg;
+static struct regulator *cpufreq_soc_reg;
+static bool busfreq_held;
 
 enum IMX6_CPUFREQ_CLKS {
 	ARM,
@@ -77,7 +79,7 @@ static int imx6q_set_target(struct cpufreq_policy *policy, unsigned int index)
 	volt = dev_pm_opp_get_voltage(opp);
 	dev_pm_opp_put(opp);
 
-	volt_old = regulator_get_voltage(arm_reg);
+	volt_old = regulator_get_voltage(cpufreq_arm_reg);
 
 	dev_dbg(cpu_dev, "%u MHz, %ld mV --> %u MHz, %ld mV\n",
 		old_freq / 1000, volt_old / 1000,
@@ -92,17 +94,28 @@ static int imx6q_set_target(struct cpufreq_policy *policy, unsigned int index)
 				return ret;
 			}
 		}
-		ret = regulator_set_voltage_tol(soc_reg, imx6_soc_volt[index], 0);
+		ret = regulator_set_voltage_tol(cpufreq_soc_reg, imx6_soc_volt[index], 0);
 		if (ret) {
 			dev_err(cpu_dev, "failed to scale vddsoc up: %d\n", ret);
 			return ret;
 		}
-		ret = regulator_set_voltage_tol(arm_reg, volt, 0);
+		ret = regulator_set_voltage_tol(cpufreq_arm_reg, volt, 0);
 		if (ret) {
 			dev_err(cpu_dev,
 				"failed to scale vddarm up: %d\n", ret);
 			return ret;
 		}
+	}
+
+	/*
+	 * Hold busfreq HIGH across every clock tree change. At <=396 MHz this
+	 * reference is dropped after the transition, letting imx6sl busfreq
+	 * enter low-bus mode only when the CPU is at its minimum OPP; any
+	 * later target wakes the bus synchronously before clocks are touched.
+	 */
+	if (!busfreq_held) {
+		request_bus_freq(BUS_FREQ_HIGH);
+		busfreq_held = true;
 	}
 
 	/*
@@ -158,10 +171,14 @@ static int imx6q_set_target(struct cpufreq_policy *policy, unsigned int index)
 		int ret1;
 
 		dev_err(cpu_dev, "failed to set clock rate: %d\n", ret);
-		ret1 = regulator_set_voltage_tol(arm_reg, volt_old, 0);
+		ret1 = regulator_set_voltage_tol(cpufreq_arm_reg, volt_old, 0);
 		if (ret1)
 			dev_warn(cpu_dev,
 				 "failed to restore vddarm voltage: %d\n", ret1);
+		if (new_freq <= 396000) {
+			release_bus_freq(BUS_FREQ_HIGH);
+			busfreq_held = false;
+		}
 		return ret;
 	}
 
@@ -171,11 +188,11 @@ static int imx6q_set_target(struct cpufreq_policy *policy, unsigned int index)
 
 	/* scaling down?  scale voltage after frequency */
 	if (new_freq < old_freq) {
-		ret = regulator_set_voltage_tol(arm_reg, volt, 0);
+		ret = regulator_set_voltage_tol(cpufreq_arm_reg, volt, 0);
 		if (ret)
 			dev_warn(cpu_dev,
 				 "failed to scale vddarm down: %d\n", ret);
-		ret = regulator_set_voltage_tol(soc_reg, imx6_soc_volt[index], 0);
+		ret = regulator_set_voltage_tol(cpufreq_soc_reg, imx6_soc_volt[index], 0);
 		if (ret)
 			dev_warn(cpu_dev, "failed to scale vddsoc down: %d\n", ret);
 		if (!IS_ERR(pu_reg)) {
@@ -183,6 +200,11 @@ static int imx6q_set_target(struct cpufreq_policy *policy, unsigned int index)
 			if (ret)
 				dev_warn(cpu_dev, "failed to scale vddpu down: %d\n", ret);
 		}
+	}
+
+	if (new_freq <= 396000) {
+		release_bus_freq(BUS_FREQ_HIGH);
+		busfreq_held = false;
 	}
 
 	return 0;
@@ -354,17 +376,17 @@ static int imx6q_cpufreq_probe(struct platform_device *pdev)
 	if (ret)
 		goto put_node;
 
-	arm_reg = regulator_get(cpu_dev, "arm");
+	cpufreq_arm_reg = regulator_get(cpu_dev, "arm");
 	pu_reg = regulator_get_optional(cpu_dev, "pu");
-	soc_reg = regulator_get(cpu_dev, "soc");
-	if (PTR_ERR(arm_reg) == -EPROBE_DEFER ||
-			PTR_ERR(soc_reg) == -EPROBE_DEFER ||
+	cpufreq_soc_reg = regulator_get(cpu_dev, "soc");
+	if (PTR_ERR(cpufreq_arm_reg) == -EPROBE_DEFER ||
+			PTR_ERR(cpufreq_soc_reg) == -EPROBE_DEFER ||
 			PTR_ERR(pu_reg) == -EPROBE_DEFER) {
 		ret = -EPROBE_DEFER;
 		dev_dbg(cpu_dev, "regulators not ready, defer\n");
 		goto put_reg;
 	}
-	if (IS_ERR(arm_reg) || IS_ERR(soc_reg)) {
+	if (IS_ERR(cpufreq_arm_reg) || IS_ERR(cpufreq_soc_reg)) {
 		dev_err(cpu_dev, "failed to get regulators\n");
 		ret = -ENOENT;
 		goto put_reg;
@@ -449,7 +471,7 @@ soc_opp_out:
 	 * Calculate the ramp time for max voltage change in the
 	 * VDDSOC and VDDPU regulators.
 	 */
-	ret = regulator_set_voltage_time(soc_reg, imx6_soc_volt[0], imx6_soc_volt[num - 1]);
+	ret = regulator_set_voltage_time(cpufreq_soc_reg, imx6_soc_volt[0], imx6_soc_volt[num - 1]);
 	if (ret > 0)
 		transition_latency += ret * 1000;
 	if (!IS_ERR(pu_reg)) {
@@ -472,7 +494,7 @@ soc_opp_out:
 	max_volt = dev_pm_opp_get_voltage(opp);
 	dev_pm_opp_put(opp);
 
-	ret = regulator_set_voltage_time(arm_reg, min_volt, max_volt);
+	ret = regulator_set_voltage_time(cpufreq_arm_reg, min_volt, max_volt);
 	if (ret > 0)
 		transition_latency += ret * 1000;
 
@@ -491,12 +513,12 @@ free_freq_table:
 out_free_opp:
 	dev_pm_opp_of_remove_table(cpu_dev);
 put_reg:
-	if (!IS_ERR(arm_reg))
-		regulator_put(arm_reg);
+	if (!IS_ERR(cpufreq_arm_reg))
+		regulator_put(cpufreq_arm_reg);
 	if (!IS_ERR(pu_reg))
 		regulator_put(pu_reg);
-	if (!IS_ERR(soc_reg))
-		regulator_put(soc_reg);
+	if (!IS_ERR(cpufreq_soc_reg))
+		regulator_put(cpufreq_soc_reg);
 
 	clk_bulk_put(num_clks, clks);
 put_node:
@@ -511,10 +533,10 @@ static void imx6q_cpufreq_remove(struct platform_device *pdev)
 	imx6_soc_volt = NULL;
 	dev_pm_opp_free_cpufreq_table(cpu_dev, &freq_table);
 	dev_pm_opp_of_remove_table(cpu_dev);
-	regulator_put(arm_reg);
+	regulator_put(cpufreq_arm_reg);
 	if (!IS_ERR(pu_reg))
 		regulator_put(pu_reg);
-	regulator_put(soc_reg);
+	regulator_put(cpufreq_soc_reg);
 
 	clk_bulk_put(num_clks, clks);
 }

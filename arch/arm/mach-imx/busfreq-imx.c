@@ -598,10 +598,12 @@ static void exit_lpm_imx6sl(void)
 		clk_set_parent(step_clk, pll2_400_clk);
 		clk_set_parent(pll1_sw_clk, step_clk);
 		/*
-		  * Need to ensure that PLL1 is bypassed and enabled
-		  * before ARM-PODF is set.
-		  */
-		clk_set_parent(pll1_bypass_clk, pll1_bypass_src_clk);
+		 * Leave PLL1 un-bypassed so imx6q-cpufreq can raise the CPU
+		 * frequency again after the bus returns to high mode. Bypassing
+		 * PLL1 here left pll1_sys at OSC and broke every later cpufreq
+		 * transition (ARM clock divider got stuck on PLL2_400).
+		 */
+		clk_set_parent(pll1_bypass_clk, pll1_clk);
 		clk_set_rate(arm_clk, org_arm_rate);
 		ultra_low_bus_freq_mode = 0;
 	}
@@ -709,13 +711,20 @@ static void reduce_bus_freq_handler(struct work_struct *work)
 	mutex_lock(&bus_freq_mutex);
 
 	if (!cancel_reduce_bus_freq) {
-		if (high_bus_count == 0 && med_bus_count == 0 && audio_bus_count == 0)
+		/*
+		 * imx6sl low-bus mode reparents ARM onto PLL1 and bypasses PLL2;
+		 * only enter it while the CPU is at the 396 MHz min OPP and no
+		 * high/audio requester is active. imx6q-cpufreq requests HIGH
+		 * before touching the clock tree and releases it at <= 396 MHz.
+		 */
+		if (high_bus_count == 0 && med_bus_count == 0 && audio_bus_count == 0 &&
+		    clk_get_rate(arm_clk) <= 396000000UL) {
 			reduce_bus_freq();
-		if (high_bus_count == 0 && med_bus_count == 0 && audio_bus_count == 0)
 			cancel_low_bus_freq_handler();
-		else
+		} else {
 			schedule_delayed_work(&low_bus_freq_handler,
 				usecs_to_jiffies(3000000));
+		}
 	}
 
 	mutex_unlock(&bus_freq_mutex);
