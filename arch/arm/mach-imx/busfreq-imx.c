@@ -66,6 +66,9 @@ static int bus_freq_scaling_is_active;
 static bool default_enable;
 module_param(default_enable, bool, 0444);
 MODULE_PARM_DESC(default_enable, "Enable busfreq scaling at boot (default: false)");
+static unsigned int low_delay_ms = 200;
+module_param(low_delay_ms, uint, 0644);
+MODULE_PARM_DESC(low_delay_ms, "Delay before entering low bus mode in ms");
 static int high_bus_count, med_bus_count, audio_bus_count, low_bus_count;
 static unsigned int ddr_low_rate;
 static int cur_bus_freq_mode;
@@ -716,14 +719,17 @@ static void reduce_bus_freq_handler(struct work_struct *work)
 		 * only enter it while the CPU is at the 396 MHz min OPP and no
 		 * high/audio requester is active. imx6q-cpufreq requests HIGH
 		 * before touching the clock tree and releases it at <= 396 MHz.
+		 * If a requester is active now, release_bus_freq() will schedule
+		 * this work again when its count drops back to zero.
 		 */
-		if (high_bus_count == 0 && med_bus_count == 0 && audio_bus_count == 0 &&
-		    clk_get_rate(arm_clk) <= 396000000UL) {
-			reduce_bus_freq();
-			cancel_low_bus_freq_handler();
-		} else {
-			schedule_delayed_work(&low_bus_freq_handler,
-				usecs_to_jiffies(3000000));
+		if (high_bus_count == 0 && med_bus_count == 0 && audio_bus_count == 0) {
+			if (clk_get_rate(arm_clk) <= 396000000UL) {
+				reduce_bus_freq();
+				cancel_low_bus_freq_handler();
+			} else {
+				schedule_delayed_work(&low_bus_freq_handler,
+					msecs_to_jiffies(1000));
+			}
 		}
 	}
 
@@ -759,7 +765,7 @@ static int set_low_bus_freq(void)
 		 * the conditions still remain the same.
 		 */
 		schedule_delayed_work(&low_bus_freq_handler,
-					usecs_to_jiffies(3000000));
+					msecs_to_jiffies(low_delay_ms));
 	return 0;
 }
 
