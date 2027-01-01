@@ -66,7 +66,7 @@ static int bus_freq_scaling_is_active;
 static bool default_enable;
 module_param(default_enable, bool, 0444);
 MODULE_PARM_DESC(default_enable, "Enable busfreq scaling at boot (default: false)");
-static unsigned int low_delay_ms = 200;
+static unsigned int low_delay_ms = 50;
 module_param(low_delay_ms, uint, 0644);
 MODULE_PARM_DESC(low_delay_ms, "Delay before entering low bus mode in ms");
 static int high_bus_count, med_bus_count, audio_bus_count, low_bus_count;
@@ -508,33 +508,32 @@ static void enter_lpm_imx6sl(void)
 				if (audio_bus_freq_mode)
 					clk_set_rate(ahb_clk, LPAPM_CLK);
 				/*
-				 * Set DDR to 24MHz.
-				 * Since we are going to bypass PLL2,
-				 * we need to move ARM clk off PLL2_PFD2
-				 * to PLL1. Make sure the PLL1 is running
-				 * at the lowest possible freq.
-				 * To work well with CPUFREQ we want to ensure that
-				 * the CPU freq does not change, so attempt to
-				 * get a freq as close to 396MHz as possible.
+				 * Set DDR to 24MHz, which bypasses PLL2. At <=396 MHz
+				 * cpufreq keeps ARM on PLL2_PFD2, so move it to PLL1 at
+				 * the same rate first. Above 396 MHz ARM is already on
+				 * PLL1 and must be left untouched (reprogramming PLL1
+				 * there mis-clocked ARM and broke later cpufreq scaling).
 				 */
-				clk_set_rate(pll1_clk,
-					clk_round_rate(pll1_clk, (org_arm_rate * 2)));
-				pll1_rate = clk_get_rate(pll1_clk);
-				arm_div = pll1_rate / org_arm_rate;
-				if (pll1_rate / arm_div > org_arm_rate)
-					arm_div++;
-				/*
-				  * Need to ensure that PLL1 is bypassed and enabled
-				  * before ARM-PODF is set.
-				  */
-				clk_set_parent(pll1_bypass_clk, pll1_clk);
-				/*
-				 * Ensure ARM CLK is lower before
-				 * changing the parent.
-				 */
-				clk_set_rate(arm_clk, org_arm_rate / arm_div);
-				/* Now set the ARM clk parent to PLL1_SYS. */
-				clk_set_parent(pll1_sw_clk, pll1_sys_clk);
+				if (org_arm_rate <= 396000000UL) {
+					clk_set_rate(pll1_clk,
+						clk_round_rate(pll1_clk, (org_arm_rate * 2)));
+					pll1_rate = clk_get_rate(pll1_clk);
+					arm_div = pll1_rate / org_arm_rate;
+					if (pll1_rate / arm_div > org_arm_rate)
+						arm_div++;
+					/*
+					  * Need to ensure that PLL1 is bypassed and enabled
+					  * before ARM-PODF is set.
+					  */
+					clk_set_parent(pll1_bypass_clk, pll1_clk);
+					/*
+					 * Ensure ARM CLK is lower before
+					 * changing the parent.
+					 */
+					clk_set_rate(arm_clk, org_arm_rate / arm_div);
+					/* Now set the ARM clk parent to PLL1_SYS. */
+					clk_set_parent(pll1_sw_clk, pll1_sys_clk);
+				}
 
 				/*
 				 * Set STEP_CLK back to OSC to save power and
@@ -597,9 +596,6 @@ static void exit_lpm_imx6sl(void)
 	clk_set_parent(periph_clk, periph_pre_clk);
 
 	if (low_bus_freq_mode || ultra_low_bus_freq_mode) {
-		/* Move ARM from PLL1_SW_CLK to PLL2_400. */
-		clk_set_parent(step_clk, pll2_400_clk);
-		clk_set_parent(pll1_sw_clk, step_clk);
 		/*
 		 * Leave PLL1 un-bypassed so imx6q-cpufreq can raise the CPU
 		 * frequency again after the bus returns to high mode. Bypassing
@@ -607,7 +603,12 @@ static void exit_lpm_imx6sl(void)
 		 * transition (ARM clock divider got stuck on PLL2_400).
 		 */
 		clk_set_parent(pll1_bypass_clk, pll1_clk);
-		clk_set_rate(arm_clk, org_arm_rate);
+		if (org_arm_rate <= 396000000UL) {
+			/* Move ARM from PLL1_SW_CLK back to PLL2_400. */
+			clk_set_parent(step_clk, pll2_400_clk);
+			clk_set_parent(pll1_sw_clk, step_clk);
+			clk_set_rate(arm_clk, org_arm_rate);
+		}
 		ultra_low_bus_freq_mode = 0;
 	}
 }
@@ -715,21 +716,14 @@ static void reduce_bus_freq_handler(struct work_struct *work)
 
 	if (!cancel_reduce_bus_freq) {
 		/*
-		 * imx6sl low-bus mode reparents ARM onto PLL1 and bypasses PLL2;
-		 * only enter it while the CPU is at the 396 MHz min OPP and no
-		 * high/audio requester is active. imx6q-cpufreq requests HIGH
-		 * before touching the clock tree and releases it at <= 396 MHz.
-		 * If a requester is active now, release_bus_freq() will schedule
-		 * this work again when its count drops back to zero.
+		 * imx6q-cpufreq holds a HIGH reference across every clock-tree
+		 * change, so counts can only be zero while no driver needs the
+		 * high bus. If a requester arrived in the meantime, its
+		 * release_bus_freq() will schedule this work again.
 		 */
 		if (high_bus_count == 0 && med_bus_count == 0 && audio_bus_count == 0) {
-			if (clk_get_rate(arm_clk) <= 396000000UL) {
-				reduce_bus_freq();
-				cancel_low_bus_freq_handler();
-			} else {
-				schedule_delayed_work(&low_bus_freq_handler,
-					msecs_to_jiffies(1000));
-			}
+			reduce_bus_freq();
+			cancel_low_bus_freq_handler();
 		}
 	}
 

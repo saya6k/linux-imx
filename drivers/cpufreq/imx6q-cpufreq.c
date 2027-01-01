@@ -25,7 +25,6 @@
 static struct regulator *cpufreq_arm_reg;
 static struct regulator *pu_reg;
 static struct regulator *cpufreq_soc_reg;
-static bool busfreq_held;
 
 enum IMX6_CPUFREQ_CLKS {
 	ARM,
@@ -108,15 +107,12 @@ static int imx6q_set_target(struct cpufreq_policy *policy, unsigned int index)
 	}
 
 	/*
-	 * Hold busfreq HIGH across every clock tree change. At <=396 MHz this
-	 * reference is dropped after the transition, letting imx6sl busfreq
-	 * enter low-bus mode only when the CPU is at its minimum OPP; any
-	 * later target wakes the bus synchronously before clocks are touched.
+	 * Hold busfreq HIGH across this clock tree change and release it after
+	 * the transition, so imx6sl busfreq can return to low-bus mode when
+	 * idle. Any later target wakes the bus synchronously before touching
+	 * the clocks.
 	 */
-	if (!busfreq_held) {
-		request_bus_freq(BUS_FREQ_HIGH);
-		busfreq_held = true;
-	}
+	request_bus_freq(BUS_FREQ_HIGH);
 
 	/*
 	 * The setpoints are selected per PLL/PDF frequencies, so we need to
@@ -175,10 +171,7 @@ static int imx6q_set_target(struct cpufreq_policy *policy, unsigned int index)
 		if (ret1)
 			dev_warn(cpu_dev,
 				 "failed to restore vddarm voltage: %d\n", ret1);
-		if (new_freq <= 396000) {
-			release_bus_freq(BUS_FREQ_HIGH);
-			busfreq_held = false;
-		}
+		release_bus_freq(BUS_FREQ_HIGH);
 		return ret;
 	}
 
@@ -202,10 +195,7 @@ static int imx6q_set_target(struct cpufreq_policy *policy, unsigned int index)
 		}
 	}
 
-	if (new_freq <= 396000) {
-		release_bus_freq(BUS_FREQ_HIGH);
-		busfreq_held = false;
-	}
+	release_bus_freq(BUS_FREQ_HIGH);
 
 	return 0;
 }
