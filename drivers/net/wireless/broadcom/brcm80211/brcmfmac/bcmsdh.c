@@ -889,8 +889,13 @@ int brcmf_sdiod_remove(struct brcmf_sdio_dev *sdiodev)
 
 static void brcmf_sdiod_host_fixup(struct mmc_host *host)
 {
-	/* runtime-pm powers off the device */
-	pm_runtime_forbid(host->parent);
+	/*
+	 * Keep runtime-pm enabled: the MMC core wraps every SDIO claim with a
+	 * host runtime reference, and the sdhci-esdhc-imx runtime callbacks
+	 * release/request i.MX busfreq around idle periods. Forbidding runtime
+	 * suspend kept high_bus_count permanently nonzero, so imx6sl busfreq
+	 * could never enter low-bus mode while Wi-Fi was up.
+	 */
 	/* avoid removal detection upon resume */
 	host->caps |= MMC_CAP_NONREMOVABLE;
 }

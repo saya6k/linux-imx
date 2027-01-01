@@ -709,8 +709,13 @@ static void reduce_bus_freq_handler(struct work_struct *work)
 	mutex_lock(&bus_freq_mutex);
 
 	if (!cancel_reduce_bus_freq) {
-		reduce_bus_freq();
-		cancel_low_bus_freq_handler();
+		if (high_bus_count == 0 && med_bus_count == 0 && audio_bus_count == 0)
+			reduce_bus_freq();
+		if (high_bus_count == 0 && med_bus_count == 0 && audio_bus_count == 0)
+			cancel_low_bus_freq_handler();
+		else
+			schedule_delayed_work(&low_bus_freq_handler,
+				usecs_to_jiffies(3000000));
 	}
 
 	mutex_unlock(&bus_freq_mutex);
@@ -833,8 +838,6 @@ void request_bus_freq(enum bus_freq_mode mode)
 		mutex_unlock(&bus_freq_mutex);
 		return;
 	}
-
-	cancel_low_bus_freq_handler();
 
 	if ((mode == BUS_FREQ_HIGH) && (!high_bus_freq_mode)) {
 		set_high_bus_freq(1);
